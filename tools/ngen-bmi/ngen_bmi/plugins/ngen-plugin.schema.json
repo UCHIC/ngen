@@ -43,6 +43,9 @@
     },
     "wrapper": {
       "$ref": "#/definitions/WrapperSection"
+    },
+    "chain": {
+      "$ref": "#/definitions/ChainSection"
     }
   },
   "required": [
@@ -246,6 +249,26 @@
       },
       "required": [
         "import"
+      ],
+      "additionalProperties": false
+    },
+    "ChainSection": {
+      "title": "ChainSection",
+      "description": "How this model's outputs can feed another model of a ``bmi_multi`` (``prepare --base``).\n\n``provides`` maps a downstream input's standard name (a key of that model's\n``variables_names_map``) to the output of this model that can supply it. That\nthe output is physically the right input is the plugin author's claim.",
+      "type": "object",
+      "properties": {
+        "provides": {
+          "title": "Provides",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minProperties": 1
+        }
+      },
+      "required": [
+        "provides"
       ],
       "additionalProperties": false
     }

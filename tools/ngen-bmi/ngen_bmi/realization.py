@@ -21,7 +21,7 @@ Location = Tuple[Any, ...]
 
 # Formulation params holding paths that ngen resolves from its working directory.
 _PARAM_PATH_KEYS = ("library_file", "init_config", "forcing_file")
-_NOT_A_PATH = ("", "/dev/null")
+NOT_A_PATH = ("", "/dev/null")
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,7 @@ def get_at(obj: Any, location: Location) -> Any:
 
 
 def _absolute(value: str, root: Path) -> str:
-    if not isinstance(value, str) or value in _NOT_A_PATH or os.path.isabs(value):
+    if not isinstance(value, str) or value in NOT_A_PATH or os.path.isabs(value):
         return value
     return os.path.normpath(os.path.join(str(root), value))
 

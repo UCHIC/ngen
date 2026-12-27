@@ -125,10 +125,14 @@ Each optional section adds one thing:
 | `parameters` | parameters settable by name (`set`), listed by `parameters()`, and checked before each run | ngen still runs the model, but `ngen_bmi` cannot change or check its parameters |
 | `codec` | a Python class that reads and writes a config format the built-in formats do not cover | |
 | `wrapper` | live mode: the model's Python BMI wrapper (§4) | config-only mode |
+| `chain` | `plugin prepare --base R --feed M` puts the model in front of other models in a realization `R` of yours: `provides` maps the standard input names its outputs can supply to those outputs | the plugin runs on its own |
 
 UEB's file is
 [`ngen-plugin.json`](https://github.com/UCHIC/ueb_bmi/blob/ngen-plugin/ngen-plugin.json) in
-ueb_bmi; it uses every section but `codec`. `ngen-bmi plugin schema` prints the JSON Schema (a copy
+ueb_bmi; it uses every section but `codec`. Its `chain` section,
+`{"provides": {"atmosphere_water__liquid_equivalent_precipitation_rate": "SWIT"}}`, lets UEB's
+rain plus snowmelt replace a downstream model's precipitation input (see "Chaining into a base
+realization" in [`tools/ngen-bmi/README.md`](../tools/ngen-bmi/README.md)). `ngen-bmi plugin schema` prints the JSON Schema (a copy
 is [`ngen-plugin.schema.json`](../tools/ngen-bmi/ngen_bmi/plugins/ngen-plugin.schema.json)).
 
 **`name`** is a lowercase identifier that must differ from the other plugins and from `ngen_bmi`'s

@@ -65,6 +65,29 @@ def test_install_refuses_builtin_name(plugins_home, fake_repo, fake_ngen):
     assert not (plugins_home / "cfe").exists()
 
 
+def test_install_refuses_builtin_type_name(plugins_home, fake_repo, fake_ngen, tmp_path):
+    data = json.loads((fake_repo / "ngen-plugin.json").read_text())
+    edit_plugin_file(fake_repo, bmi=dict(data["bmi"], model_type_name="CFE"))
+    with pytest.raises(PluginError, match="'cfe'.*built-in model 'cfe'"):
+        plugins.install(fake_repo, prefix=tmp_path / "prefix")
+    assert not (plugins_home / "fake").exists()
+
+
+def test_install_refuses_another_plugins_type_name(installed_fake, plugins_home, fake_ll_repo,
+                                                   tmp_path):
+    data = json.loads((fake_ll_repo / "ngen-plugin.json").read_text())
+    edit_plugin_file(fake_ll_repo, bmi=dict(data["bmi"], aliases=["Fake"]))
+    with pytest.raises(PluginError, match="'fake'.*plugin 'fake'"):
+        plugins.install(fake_ll_repo, prefix=tmp_path / "ll-prefix")
+    assert not (plugins_home / data["name"]).exists()
+
+
+def test_install_two_plugins_and_reinstall(installed_fake, installed_ll, fake_repo, tmp_path):
+    assert set(plugins.installed()) == {"fake", installed_ll.name}
+    plugins.install(fake_repo, prefix=tmp_path / "prefix")      # its own type name is no clash
+    assert set(plugins.installed()) == {"fake", installed_ll.name}
+
+
 def test_install_bmi_fortran_needs_flag(plugins_home, fake_repo, fake_ngen, monkeypatch, tmp_path):
     data = json.loads((fake_repo / "ngen-plugin.json").read_text())
     edit_plugin_file(fake_repo, bmi=dict(data["bmi"], type="bmi_fortran"))

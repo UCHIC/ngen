@@ -7,12 +7,14 @@ BMI model (library, build, prepare command, parameter catalog, Python wrapper);
 before ngen is started.
 """
 
+from .chain import ChainResult
 from .checks import check
 from .registry import Plugin, get, install, installed, plugins_dir, prepare, remove, schema
 from .runspec import RunSpec
 from .schema import (PLUGIN_FILE, RUN_FILE, PluginError, PluginFile, PluginWarning, RunFile,
                      json_schema, load_plugin_file, load_run_file)
 
-__all__ = ["PLUGIN_FILE", "RUN_FILE", "Plugin", "PluginError", "PluginFile", "PluginWarning",
-           "RunFile", "RunSpec", "check", "get", "install", "installed", "json_schema",
-           "load_plugin_file", "load_run_file", "plugins_dir", "prepare", "remove", "schema"]
+__all__ = ["PLUGIN_FILE", "RUN_FILE", "ChainResult", "Plugin", "PluginError", "PluginFile",
+           "PluginWarning", "RunFile", "RunSpec", "check", "get", "install", "installed",
+           "json_schema", "load_plugin_file", "load_run_file", "plugins_dir", "prepare", "remove",
+           "schema"]

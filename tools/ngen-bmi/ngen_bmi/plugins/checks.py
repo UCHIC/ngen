@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Union
 
 from ..hydrofabric import Hydrofabric
-from ..realization import get_at, iter_modules, resolve_id
+from ..realization import NOT_A_PATH, get_at, iter_modules, resolve_id
 from .registry import (NAME_PATTERN, Plugin, _library, _plugin_file_path, bmi_type_problem,
                        builtin_names, copied_files, get, plugins_dir)
 from .runspec import RunSpec
@@ -131,10 +131,16 @@ def _run_problems(file: PluginFile, run: RunSpec, plugin: Optional[Plugin] = Non
         if not block.get("formulations"):
             block = realization.get("global", {})
         for ref in iter_modules(block):
+            params = get_at(block, ref.location)
             if str(ref.model_type_name).lower() not in names:
+                # Another model (e.g. chained with the plugin): only its init_config is checked.
+                init = params.get("init_config")
+                if isinstance(init, str) and init not in NOT_A_PATH:
+                    init_path = _resolve(resolve_id(init, cat), run.folder)
+                    if not init_path.is_file():
+                        missing_init.append(str(init_path))
                 continue
             matched += 1
-            params = get_at(block, ref.location)
             lib = params.get("library_file")
             if lib:
                 libraries[lib] = _resolve(resolve_id(lib, cat), run.folder)

@@ -22,6 +22,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Union
 
 from .. import registry as builtin_registry
 from .. import runner
+from .chain import chain, parse_fill
 from .commands import fill, fill_one, run_streaming
 from .runspec import RunSpec, _ids
 from .schema import PLUGIN_FILE, RUN_FILE, PluginError, PluginFile, PluginWarning, json_schema, \
@@ -73,8 +74,7 @@ class Plugin:
 
     def match_names(self) -> Set[str]:
         """Lower-cased ``model_type_name`` and aliases: realization modules with these are ours."""
-        bmi = self.file.bmi
-        return {n.lower() for n in [bmi.model_type_name, *bmi.aliases]}
+        return self.file.bmi.match_names()
 
 
 def copied_files(file: PluginFile) -> List[str]:
@@ -95,6 +95,27 @@ def builtin_names() -> Set[str]:
         return set(builtin_registry.load_registry())
     except OSError:
         return set()
+
+
+def _type_name_problem(file: PluginFile) -> Optional[str]:
+    """Why ``file``'s type names are taken: a realization module must match one model only."""
+    try:
+        owners = {f"built-in model {key!r}": builtin_registry.model_type_names(entry)
+                  for key, entry in builtin_registry.load_registry().items()}
+    except OSError:
+        owners = {}
+    with warnings.catch_warnings():     # an unusable plugin folder is not this install's concern
+        warnings.simplefilter("ignore", PluginWarning)
+        owners.update({f"plugin {name!r}": plugin.match_names()
+                       for name, plugin in installed().items() if name != file.name})
+    for owner, names in owners.items():
+        shared = sorted(names & file.bmi.match_names())
+        if shared:
+            remove = ", or remove that plugin" if owner.startswith("plugin") else ""
+            return (f"plugin {file.name!r}: model type name {', '.join(map(repr, shared))} "
+                    f"already belongs to {owner} (case is ignored); change bmi.model_type_name "
+                    f"or bmi.aliases{remove}")
+    return None
 
 
 def bmi_type_problem(bmi_type: str, ngen: Optional[PathLike] = None) -> Optional[str]:
@@ -197,7 +218,7 @@ def install(path: PathLike, *, prefix: Optional[PathLike] = None, source: Option
     if file.name in builtin_names():
         raise PluginError(f"plugin name {file.name!r} is a built-in ngen_bmi model; "
                           "choose another name")
-    problem = bmi_type_problem(file.bmi.type)
+    problem = _type_name_problem(file) or bmi_type_problem(file.bmi.type)
     if problem:
         raise PluginError(problem)
     for rel in copied_files(file):
@@ -381,15 +402,38 @@ def _prep_python(plugin: Plugin) -> str:
 
 
 def prepare(name: str, *, gpkg: PathLike, forcing: PathLike, start: str, end: str, out: PathLike,
-            ids: Union[str, Sequence[str], None] = None, extra: Iterable[str] = ()) -> RunSpec:
+            ids: Union[str, Sequence[str], None] = None, extra: Iterable[str] = (),
+            base: Optional[PathLike] = None, feed: Optional[str] = None,
+            base_root: Optional[PathLike] = None, drop: Sequence[str] = (),
+            fill_zero: Sequence[str] = (), routing: Optional[PathLike] = None,
+            drop_params: Sequence[str] = ()) -> RunSpec:
     """Run plugin ``name``'s prepare command in ``out`` and return the run it wrote.
 
     Relative ``gpkg``, ``forcing`` and ``out`` are taken from the current
     directory (the command itself runs in ``out``). ``ids`` limits it to some
     catchments; ``extra`` arguments are appended unchanged. The command must
     write ``ngen-run.json`` in ``out``; an older one left there is an error.
+
+    With ``base`` and ``feed``, the plugin is then chained into the base
+    realization's bmi_multi before the ``feed`` module (see
+    :func:`ngen_bmi.plugins.chain.chain` for ``base_root``, ``drop``,
+    ``fill_zero``, ``routing`` and ``drop_params``); the run returned is the chained one and
+    ``chain-report.txt`` in ``out`` says what was changed.
     """
+    chained = base is not None or feed is not None
+    if chained and (base is None or feed is None):
+        raise PluginError("chaining needs both a base realization (--base) and the module the "
+                          "plugin feeds (--feed)")
+    if not chained and (base_root is not None or drop or fill_zero or routing is not None
+                        or drop_params):
+        raise PluginError("--base-root, --drop, --fill-zero, --routing and --drop-params are for "
+                          "chaining; give a base realization (--base) and the module to feed "
+                          "(--feed)")
+    fills = [parse_fill(f) for f in fill_zero]     # bad specs fail before the prepare command
     plugin = get(name)
+    if chained and plugin.file.chain is None:
+        raise PluginError(f"plugin {name!r} has no 'chain' section in its plugin file, so it "
+                          "cannot be chained into a base realization")
     prep = plugin.file.prepare
     if prep is None:
         raise PluginError(f"plugin {name!r} has no prepare command; make the run folder yourself "
@@ -414,7 +458,11 @@ def prepare(name: str, *, gpkg: PathLike, forcing: PathLike, start: str, end: st
     if after == before:   # left over from an earlier prepare
         raise PluginError(f"{run_file} was not written by this prepare (it is unchanged since "
                           f"before the command); see {out_dir / 'prepare.log'}")
-    return RunSpec.load(out_dir)
+    run = RunSpec.load(out_dir)
+    if not chained:
+        return run
+    return chain(run, plugin, base, feed, base_root=base_root, drop=drop, fill_zero=fills,
+                 routing=routing, gpkg=values["gpkg"], drop_params=drop_params).run
 
 
 def _stat(path: Path) -> Optional[tuple]:

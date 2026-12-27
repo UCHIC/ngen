@@ -8,8 +8,13 @@ plus an ngen binary, ``data/gage-10109001`` (``make -C commands prepare-data``) 
 baseline ``data/gage-10109001-ueb-baseline/global`` (CSVs of the old ``prepare-ueb``/``run-ueb``
 targets, 88 catchments). ``UEB_BMI_SRC`` (default ``~/ueb_bmi``) is the ueb_bmi checkout, used
 for the config-only install. The baseline test runs every catchment; the others use a
-3-catchment subset (about 10 minutes in all).
+3-catchment subset (about 10 minutes in all). The chained tests put UEB in front of CFE in the
+gage's own realization (``data/gage-10109001/config/realization.json``) and route with t-route,
+so they also need a routing build (``install-troute configure-routing build``);
+``UEB_CFE_REFERENCE`` (default ``runs/ueb-cfe-routed2``) is the hand-wired UEB -> CFE -> t-route
+run folder they compare against, skipped when missing.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -23,6 +28,7 @@ import pytest
 from ngen_bmi import Project, find_ngen, plugins
 from ngen_bmi.plugins import RunSpec
 from ngen_bmi.registry import REPO_ROOT
+from ngen_bmi.routing import STREAM_OUTPUT_DIR, read_stream_output
 
 pytestmark = [pytest.mark.ngen, pytest.mark.ueb]
 
@@ -34,6 +40,10 @@ START, END = "2010-12-01", "2011-01-31T23"
 EXTRA = ["--synthetic", "--resolution", "500"]
 SUBSET = ["cat-2861379", "cat-2861380", "cat-2861387"]
 SUBSET_NEXUS = ["nex-2861380", "nex-2861381", "nex-2861388"]
+BASE = DATA / "config/realization.json"
+CHAIN_IDS = ["cat-2861379", "cat-2861380"]
+CHAIN_EXTRA = ["--synthetic"]                 # as the hand-wired reference run was prepared
+CHAIN_REFERENCE = Path(os.environ.get("UEB_CFE_REFERENCE", REPO_ROOT / "runs/ueb-cfe-routed2"))
 # Read now: conftest points NGEN_PLUGINS_DIR at an empty folder for every test.
 USER_PLUGINS = plugins.plugins_dir()
 UEB_SOURCE = Path(os.environ.get("UEB_BMI_SRC", "~/ueb_bmi")).expanduser()
@@ -256,3 +266,62 @@ def test_lean_ngen_same_csvs(work, subset, subset_run, live):
     """An ngen built without BMI C/Fortran/Python still runs UEB (bmi_c++ is always built in)."""
     result = Project.from_run(subset).run(work / "lean-run", ngen=LEAN_NGEN)
     assert_same_outputs(result.run_dir, subset_run.run_dir, names=subset_files())
+
+
+# ------------------------------------------------------------------ chained into the gage's realization
+@pytest.fixture(scope="module")
+def chained(work, user_plugins):
+    """UEB chained before CFE in the gage's realization, Noah dropped, CFE's base
+    model_params removed (the hand-wired reference has none); prepared and run."""
+    from ngen_bmi.runner import ngen_info
+    info = ngen_info(find_ngen())
+    for feature in ("NGEN_WITH_BMI_C", "NGEN_WITH_ROUTING"):
+        if info.get(feature, "OFF").upper() != "ON":
+            pytest.skip(f"ngen was built without {feature} (make -C commands install-troute "
+                        "configure-routing build)")
+    for mod in ("nwm_routing", "pymt_cfe"):
+        try:
+            __import__(mod)
+        except ImportError:
+            pytest.skip(f"{mod} is not installed")
+    if not BASE.is_file():
+        pytest.skip(f"{BASE} is missing")
+    run = plugins.prepare("ueb", gpkg=GPKG, forcing=FORCING, start=START, end=END,
+                          out=work / "chained", ids=CHAIN_IDS, extra=CHAIN_EXTRA, base=BASE,
+                          feed="cfe", drop=["noah"],
+                          fill_zero=["water_potential_evaporation_flux=sloth_pet:m/s"],
+                          drop_params=["cfe"])
+    return run, Project.from_run(run).run(work / "chained-run")
+
+
+def test_chained_realization_and_run(chained):
+    run, result = chained
+    real = json.loads(run.realization.read_text())
+    modules = [m["params"] for m in real["global"]["formulations"][0]["params"]["modules"]]
+    assert [m["model_type_name"] for m in modules] == ["SLOTH", "UEB", "CFE"]
+    cfe = modules[2]
+    assert cfe["variables_names_map"]["atmosphere_water__liquid_equivalent_precipitation_rate"] \
+        == "SWIT"
+    assert cfe["variables_names_map"]["water_potential_evaporation_flux"] == "sloth_pet"
+    assert "model_params" not in cfe
+    report = (run.folder / "chain-report.txt").read_text()
+    assert "dropped NoahOWP" in report and "the base's model_params removed" in report
+    assert not [p for p in run.folder.rglob("*") if p.is_symlink()]
+    assert result.catchment_ids() == CHAIN_IDS
+    flow = result.routing()
+    assert set(flow["feature_id"]) >= {2861380, 2861381}
+    assert np.isfinite(flow["flow"]).all() and (flow["flow"] >= 0).all()
+    assert flow["flow"].max() > 0          # UEB's melt reaches the channels through CFE
+
+
+@pytest.mark.skipif(not (CHAIN_REFERENCE / STREAM_OUTPUT_DIR).is_dir(),
+                    reason=f"no hand-wired UEB -> CFE -> t-route run at {CHAIN_REFERENCE} "
+                           "(set UEB_CFE_REFERENCE)")
+def test_chained_matches_hand_wired_reference(chained):
+    """The generic chaining gives the same routed flow as the realization wired by hand."""
+    _, result = chained
+    got = result.routing().set_index(["feature_id", "time"])["flow"]
+    ref = read_stream_output(sorted((CHAIN_REFERENCE / STREAM_OUTPUT_DIR).glob("*.nc")))
+    ref = ref.set_index(["feature_id", "time"])["flow"]
+    assert sorted(got.index) == sorted(ref.index)
+    np.testing.assert_allclose(got.loc[ref.index].to_numpy(), ref.to_numpy(), rtol=0, atol=1e-9)

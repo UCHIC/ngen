@@ -3,7 +3,10 @@
     ngen-bmi plugin install <path> [--prefix P] [--source DIR] [--no-build] [--no-wrapper]
     ngen-bmi plugin list
     ngen-bmi plugin check <name or file> [RUN_FOLDER]
-    ngen-bmi plugin prepare <name> --gpkg G --forcing F --start S --end E --out DIR [--ids ...] [-- extra]
+    ngen-bmi plugin prepare <name> --gpkg G --forcing F --start S --end E --out DIR [--ids ...]
+        [--base R.json --feed MODULE [--base-root DIR] [--drop MODULE ...]
+         [--fill-zero INPUT[=VARIABLE]:UNITS ...] [--routing YAML]
+         [--drop-params MODULE ...]] [-- extra]
     ngen-bmi plugin run [RUN_FOLDER] [--run-dir OUT] | --realization R --gpkg G [--ids ...] [--root DIR]
     ngen-bmi plugin schema
     ngen-bmi plugin remove <name>
@@ -19,6 +22,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import registry
+from .chain import REPORT_FILE
 from .checks import check
 from .runspec import RunSpec
 from .schema import PluginError
@@ -70,8 +74,15 @@ def _check(args) -> int:
 
 def _prepare(args) -> int:
     run = registry.prepare(args.name, gpkg=args.gpkg, forcing=args.forcing, start=args.start,
-                           end=args.end, out=args.out, ids=_ids(args.ids), extra=args.extra)
+                           end=args.end, out=args.out, ids=_ids(args.ids), extra=args.extra,
+                           base=args.base, feed=args.feed, base_root=args.base_root,
+                           drop=_ids(args.drop) or (), fill_zero=args.fill_zero or (),
+                           routing=args.routing, drop_params=_ids(args.drop_params) or ())
     count = "all" if run.catchments is None else str(len(run.catchments))
+    if args.base:
+        report = (run.folder / REPORT_FILE).read_text(encoding="utf-8")
+        print(f"Chained {args.name} into {args.base}:\n"
+              + "".join(f"  {line}\n" for line in report.splitlines()), end="")
     print(f"Prepared {run.folder} ({count} catchments)\n  realization: {run.realization}\n"
           f"Run it with: ngen-bmi plugin run {run.folder}")
     return 0
@@ -134,6 +145,20 @@ def _parser() -> argparse.ArgumentParser:
     for opt in ("gpkg", "forcing", "start", "end", "out"):
         p.add_argument("--" + opt, required=True)
     p.add_argument("--ids", nargs="+", help="catchment ids (space- or comma-separated)")
+    g = p.add_argument_group("chaining into a base realization (the plugin file needs 'chain')")
+    g.add_argument("--base", help="realization with a global bmi_multi to put the plugin into")
+    g.add_argument("--feed", help="module the plugin feeds (model_type_name, or cfe, noah, ...); "
+                                  "the plugin goes just before it")
+    g.add_argument("--base-root", help="folder the base's relative paths start from (default: "
+                                       "the base's folder or its parent)")
+    g.add_argument("--drop", nargs="+", metavar="MODULE", help="modules of the base to remove")
+    g.add_argument("--fill-zero", action="append", metavar="INPUT[=VARIABLE]:UNITS",
+                   help="give an input left without a source a constant 0 from SLOTH "
+                        "(repeatable)")
+    g.add_argument("--routing", help="t-route YAML to use instead of the base's")
+    g.add_argument("--drop-params", nargs="+", metavar="MODULE",
+                   help="kept modules whose base model_params are removed (they then use their "
+                        "init_config values)")
     p.set_defaults(func=_prepare)
 
     p = sub.add_parser("run", help="run ngen on a run folder, or on a realization and gpkg")

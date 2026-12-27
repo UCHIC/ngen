@@ -30,7 +30,8 @@ import numpy as np
 import pandas as pd
 
 __all__ = ["ROUTING_CONFIG", "STREAM_OUTPUT_DIR", "routing_timesteps", "build_routing_config",
-           "write_routing_config", "read_stream_output", "chanobs_path", "read_chanobs"]
+           "write_routing_config", "read_stream_output", "chanobs_path", "read_chanobs",
+           "write_absolute_config"]
 
 PathLike = Union[str, Path]
 
@@ -147,12 +148,17 @@ def _absolute(value: Any, root: Path) -> Any:
     return str(p) if p.is_absolute() else str((root / p).resolve())
 
 
-def _relocate(node: Any, root: Path, run_dir: Path) -> None:
-    """Input paths absolute against ``root``; output folders and files into ``run_dir``."""
+def _relocate(node: Any, root: Path, run_dir: Optional[Path] = None) -> None:
+    """Input paths absolute against ``root``; output folders and files into ``run_dir``.
+
+    Without ``run_dir`` the output paths are left as they are.
+    """
     if isinstance(node, dict):
         for key, value in node.items():
             if key in _INPUT_PATH_KEYS:
                 node[key] = _absolute(value, root)
+            elif run_dir is None:
+                _relocate(value, root)
             elif key in _OUTPUT_DIR_KEYS and isinstance(value, str) and value.strip():
                 node[key] = str(run_dir) + "/"
             elif key in _OUTPUT_FILE_KEYS and isinstance(value, str) and value.strip():
@@ -162,6 +168,27 @@ def _relocate(node: Any, root: Path, run_dir: Path) -> None:
     elif isinstance(node, list):
         for item in node:
             _relocate(item, root, run_dir)
+
+
+def write_absolute_config(src: PathLike, dst: PathLike, root: PathLike) -> None:
+    """Copy the t-route YAML ``src`` to ``dst`` with its input paths absolute against ``root``.
+
+    Output folders and files are left as they are: :func:`build_routing_config`
+    moves them into each run's directory. A missing or unreadable ``src``, or one
+    that is not a YAML mapping, is a ``ValueError``.
+    """
+    src, dst = Path(src), Path(dst)
+    yaml = _yaml()
+    if not src.is_file():
+        raise ValueError(f"t-route config not found: {src}")
+    try:
+        cfg = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as e:
+        raise ValueError(f"{src}: not readable YAML: {e}") from None
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{src} is not a t-route config (a YAML mapping)")
+    _relocate(cfg, Path(root).resolve())
+    dst.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
 
 def _merge(base: Dict, extra: Mapping) -> Dict:

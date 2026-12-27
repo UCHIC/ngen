@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Dict, Iterator, List, Optional, Set, Union
 
 from pydantic.v1 import BaseModel, Extra, Field, ValidationError, conint, constr, root_validator
 
@@ -20,7 +20,8 @@ except ImportError:  # pragma: no cover
 
 __all__ = ["PLUGIN_FILE", "RUN_FILE", "PLACEHOLDERS", "PREPARE_PLACEHOLDERS", "PluginError",
            "PluginWarning", "BmiSection", "BuildSection", "PrepareSection", "ConfigFormat",
-           "ConfigFileRef", "ParametersSection", "WrapperSection", "PluginFile", "RunFile",
+           "ConfigFileRef", "ParametersSection", "WrapperSection", "ChainSection", "PluginFile",
+           "RunFile",
            "load_plugin_file", "load_run_file", "json_schema", "placeholders_in"]
 
 PLUGIN_FILE = "ngen-plugin.json"
@@ -56,6 +57,10 @@ class BmiSection(_Model):
     model_type_name: str
     aliases: List[str] = []
     library: str
+
+    def match_names(self) -> Set[str]:
+        """Lower-cased ``model_type_name`` and aliases: realization modules with these are ours."""
+        return {n.lower() for n in [self.model_type_name, *self.aliases]}
 
 
 class BuildSection(_Model):
@@ -106,6 +111,28 @@ class WrapperSection(_Model):
     build_env: Dict[str, str] = {}
 
 
+class ChainSection(_Model):
+    """How this model's outputs can feed another model of a ``bmi_multi`` (``prepare --base``).
+
+    ``provides`` maps a downstream input's standard name (a key of that model's
+    ``variables_names_map``) to the output of this model that can supply it. That
+    the output is physically the right input is the plugin author's claim.
+    """
+
+    provides: Dict[constr(min_length=1), constr(min_length=1)]
+
+    class Config(_Model.Config):
+        @staticmethod
+        def schema_extra(schema, model):
+            schema["properties"]["provides"]["minProperties"] = 1
+
+    @root_validator(skip_on_failure=True)
+    def _not_empty(cls, values):
+        if not values.get("provides"):
+            raise ValueError("chain.provides is empty")
+        return values
+
+
 class PluginFile(_Model):
     """``ngen-plugin.json``: what a model is and how to build, prepare and parameterize it."""
 
@@ -119,6 +146,7 @@ class PluginFile(_Model):
     parameters: Optional[ParametersSection] = None
     codec: Optional[constr(regex=r"^[^:]+\.py:[A-Za-z_]\w*$")] = None
     wrapper: Optional[WrapperSection] = None
+    chain: Optional[ChainSection] = None
 
     @root_validator(skip_on_failure=True)
     def _check(cls, values):

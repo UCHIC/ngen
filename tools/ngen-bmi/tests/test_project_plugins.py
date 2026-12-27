@@ -89,6 +89,13 @@ def test_plugin_name_clash_raises(installed_fake):
         model_sources(plugins={"cfe": dataclasses.replace(installed_fake, name="cfe")})
 
 
+def test_plugin_type_name_clash_raises(installed_fake):
+    from ngen_bmi.registry import model_sources
+    other = dataclasses.replace(installed_fake, name="other")
+    with pytest.raises(KeyError, match="'other'.*'fake'"):
+        model_sources(plugins={"fake": installed_fake, "other": other})
+
+
 def test_parallel_run_with_subset_refused(prepared_fake, fake_ngen, tmp_path):
     # partitionGenerator partitions the whole hydrofabric, not the subset
     with pytest.raises(NotImplementedError, match="subset"):

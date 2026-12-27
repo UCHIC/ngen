@@ -469,6 +469,10 @@ result = p.run("runs/ueb-rho300")
   `${NGEN_PLUGINS_DIR:-~/.local/share/ngen/plugins}/<name>/`, with `install.json` (source, prefix,
   library). `Project` reads only this folder, so a change in the model repo takes effect on the next
   install. `plugins.installed()`, `get`, `remove`, `check` and `schema` work on it.
+- **Several plugins.** Any number can be installed side by side. Their `model_type_name`s and aliases
+  must differ (ignoring case) from each other's and from the built-in models'; `install` refuses a
+  clash. Python wrappers are all installed into the environment that runs `ngen-bmi`, so their
+  dependencies must be compatible. `prepare --base` chains one plugin into a run.
 - **Run files.** `prepare` runs the plugin's preparation command in `out`, which writes
   `ngen-run.json`: the realization, the hydrofabric, and `"all"` or the lists of catchments and
   nexuses. `Project.from_run(folder or RunSpec)` loads it; `RunSpec.from_files(realization=...,
@@ -486,6 +490,55 @@ result = p.run("runs/ueb-rho300")
   catalog key. All problems are reported together, before ngen starts.
 - **Terminal.** `ngen-bmi plugin install|list|check|prepare|run|schema|remove`, and the Make
   targets `plugin-install`, `plugin-prepare`, `plugin-run`, `plugin-list`.
+- **Chaining into a base realization.** A plugin whose file has a `chain` section can be put in
+  front of a model of an existing realization (e.g. NGIAB's SLOTH + Noah-OWP + CFE) at prepare
+  time. The plugin declares which downstream inputs, by standard name, its outputs can supply;
+  UEB's says its `SWIT` can be CFE's precipitation:
+
+  ```json
+  "chain": { "provides": { "atmosphere_water__liquid_equivalent_precipitation_rate": "SWIT" } }
+  ```
+
+  ```sh
+  ngen-bmi plugin prepare ueb --gpkg data/gage-10109001/config/gage-10109001_subset.gpkg \
+      --forcing data/gage-10109001/forcings/forcings.nc --start 2010-12-01 --end 2011-01-31T23 \
+      --ids cat-2861379 cat-2861380 --out runs/ueb-cfe \
+      --base data/gage-10109001/config/realization.json --feed cfe \
+      --drop noah --fill-zero water_potential_evaporation_flux=sloth_pet:m/s
+  # make -C commands plugin-prepare PLUGIN=ueb ... BASE=... FEED=cfe DROP=noah \
+  #     FILL_ZERO=water_potential_evaporation_flux=sloth_pet:m/s [ROUTING=...]
+  ```
+
+  After the plugin's own prepare, the plugin's module goes into the base's global `bmi_multi`
+  just before `--feed`, and each `provides` input of that module is mapped to the plugin's
+  output; what supplied it before is reported (`CFE ...: QINSUR (NoahOWP) -> SWIT (ueb)`).
+  `--drop` removes modules (default: keep all). An input left without a source is an error that
+  lists it, unless `--fill-zero INPUT[=VARIABLE]:UNITS` gives it a constant 0 from the base's
+  SLOTH module (`VARIABLE` defaults to `sloth_<INPUT>`; ngen converts from `UNITS`; with Make,
+  write units without spaces, e.g. `m/s`). "Without a source" means: not a declared output of a
+  remaining module (`main_output_variable`, `output_variables`, SLOTH's variables) and not a
+  variable of the plugin's NetCDF forcing, and either a dropped module declared it or came
+  before, or only SLOTH comes before the module. Inputs that may still be an undeclared output
+  of an earlier module (Noah's `EVAPOTRANS`) are warnings; so is everything when the forcing
+  cannot be read (not NetCDF, or no `netCDF4`), since forcing variables cannot then be told
+  apart. Keeping Noah therefore needs a plugin forcing with Noah's variables. The plugin's `time`
+  and forcing are kept, and the base `bmi_multi`'s `main_output_variable`. Modules keep the
+  base's `model_params` (NGIAB's are calibrated for its gage), which apply to every catchment
+  of the run; the report lists them. `--drop-params MODULE ...` (Make: `DROP_PARAMS=`) removes
+  them from those modules, which then use their `init_config` values. The base's
+  relative paths are made absolute against `--base-root` (default: the base's folder or its
+  parent, whichever holds its `init_config` files); nothing is copied or linked, so the run
+  folder has no symlinks. The base's t-route YAML, or `--routing YAML`, is copied into the run
+  folder (`troute_<plugin>_<feed>.yaml`) with its input paths made absolute. The result is
+  `realization_<plugin>_<feed>.json`, loaded with `Project` before `ngen-run.json` is pointed at
+  it and at `--gpkg` (on any failure the new files are removed); the plugin-only realization
+  stays, and `chain-report.txt` lists every change.
+  `plugins.prepare(..., base=, feed=, drop=, fill_zero=, routing=, base_root=)` does the same.
+  Limits: a standard name says *what* a variable is, not that it is physically the right input,
+  which is the plugin author's claim; unit conversion depends on the model reporting its units
+  to ngen correctly. Only a global `bmi_multi` base, one plugin and input renaming are supported
+  (no per-catchment realizations, time step changes or feeding several modules). `plugin
+  check` also checks that every other module's `init_config` exists for every catchment.
 - **UEB's NetCDF outputs.** UEB writes its per-cell NetCDF files relative to ngen's working folder
   (the prepared folder), not to `run_dir`, so two runs from one prepared folder overwrite them. The
   CSVs are kept per run.

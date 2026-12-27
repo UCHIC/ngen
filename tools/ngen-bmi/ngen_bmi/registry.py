@@ -38,6 +38,11 @@ def load_registry(path: Union[str, Path, None] = None) -> Dict[str, Dict]:
     return {k: v for k, v in raw.items() if not k.startswith("_")}
 
 
+def model_type_names(entry: Dict) -> FrozenSet[str]:
+    """The lower-cased ``realization_model_types`` of a registry entry."""
+    return frozenset(t.lower() for t in entry.get("realization_model_types", []))
+
+
 def matches_model_type(model_type_name: Optional[str], entry: Dict) -> bool:
     """Whether a realization's ``model_type_name`` names this registry entry's model.
 
@@ -46,8 +51,7 @@ def matches_model_type(model_type_name: Optional[str], entry: Dict) -> bool:
     """
     if not model_type_name:
         return False
-    wanted = str(model_type_name).lower()
-    return wanted in {t.lower() for t in entry.get("realization_model_types", [])}
+    return str(model_type_name).lower() in model_type_names(entry)
 
 
 def keys_for_model_type(model_type_name: Optional[str], registry: Dict[str, Dict]) -> List[str]:
@@ -98,8 +102,7 @@ def _builtin_source(key: str, entry: Dict) -> ModelSource:
             codec = get_spec(bmi_setup_key).codec
         except KeyError:
             codec = None
-    return ModelSource(key, frozenset(t.lower() for t in entry.get("realization_model_types", [])),
-                       catalog, codec, bmi_setup_key, entry)
+    return ModelSource(key, model_type_names(entry), catalog, codec, bmi_setup_key, entry)
 
 
 def _import_wrapper(plugin: "Plugin") -> Optional[type]:
@@ -175,7 +178,8 @@ def model_sources(registry: Optional[Dict[str, Dict]] = None,
     """Built-in models (``registry``, default ``wrappers.json``) plus installed plugins.
 
     ``plugins`` defaults to :func:`ngen_bmi.plugins.installed`. A plugin with a
-    built-in's name is an error (``KeyError``).
+    built-in's name, or with a type name or alias another model has, is an error
+    (``KeyError``): a realization module must match one model only.
     """
     if registry is None:
         registry = load_registry()
@@ -187,5 +191,11 @@ def model_sources(registry: Optional[Dict[str, Dict]] = None,
         if name in sources:
             raise KeyError(f"plugin {name!r} has the name of a built-in model; remove it with "
                            f"'ngen-bmi plugin remove {name}' and install it under another name")
+        for key, source in sources.items():
+            shared = sorted(plugin.match_names() & source.match_names)
+            if shared:
+                raise KeyError(f"plugin {name!r} and model {key!r} share the model type name "
+                               f"{', '.join(map(repr, shared))}; remove a plugin with "
+                               "'ngen-bmi plugin remove <name>' or change its type name")
         sources[name] = _plugin_source(plugin)
     return sources
