@@ -11,7 +11,7 @@ import subprocess
 import sys
 from collections import deque
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, Iterable, List, Optional, Union
 
 from .schema import PluginError, placeholders_in
 
@@ -58,16 +58,18 @@ def fill(template: Template, values: Dict[str, str]) -> List[str]:
 
 
 def run_streaming(cmd: List[str], *, cwd: Path, log: Path,
-                  env: Optional[Dict[str, str]] = None) -> None:
+                  env: Optional[Dict[str, str]] = None, unset: Iterable[str] = ()) -> None:
     """Run ``cmd`` in ``cwd``, copying its output to ``sys.stdout`` and to ``log`` as it comes.
 
     ``sys.stdout`` is flushed after every line so a notebook cell shows a long
-    build as it runs. ``env`` is added to the current environment. A non-zero
-    exit raises :class:`PluginError` naming ``log`` with its last lines.
+    build as it runs. ``env`` is added to the current environment, without the
+    variables named in ``unset``. A non-zero exit raises :class:`PluginError`
+    naming ``log`` with its last lines.
     """
     log = Path(log)
     log.parent.mkdir(parents=True, exist_ok=True)
-    full_env = dict(os.environ, **(env or {}))
+    full_env = {k: v for k, v in os.environ.items() if k not in set(unset)}
+    full_env.update(env or {})
     tail: deque = deque(maxlen=20)
     with open(log, "w", encoding="utf-8") as fh:
         fh.write("$ " + " ".join(cmd) + "\n")

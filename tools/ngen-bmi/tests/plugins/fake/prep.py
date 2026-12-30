@@ -40,7 +40,7 @@ realization = {
 }
 (out / "realization.json").write_text(json.dumps(realization, indent=2))
 (out / "prep-args.json").write_text(json.dumps({"args": vars(args), "extra": extra,
-                                                "cwd": os.getcwd()}))
+                                                "cwd": os.getcwd(), "env": dict(os.environ)}))
 print("prepared", len(ids), "catchments")
 if "--no-run-file" not in extra:
     (out / "ngen-run.json").write_text(json.dumps({

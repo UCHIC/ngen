@@ -352,6 +352,11 @@ def schema() -> dict:
 
 # --- prepare -------------------------------------------------------------------------------------
 
+# Where this Python's PROJ and GDAL keep their data (conda sets these). The packages in a separate
+# prep environment bring their own, and a newer PROJ rejects an older proj.db.
+_GEO_DATA_VARS = ("PROJ_DATA", "PROJ_LIB", "GDAL_DATA")
+
+
 def _version(text: str) -> tuple:
     return tuple(int(p) for p in text.strip().split("."))
 
@@ -447,7 +452,8 @@ def prepare(name: str, *, gpkg: PathLike, forcing: PathLike, start: str, end: st
                           "and use RunSpec.from_files or an ngen-run.json")
     out_dir = Path(out).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    python = _prep_python(plugin) if (prep.python or prep.requirements) else sys.executable
+    own_env = bool(prep.python or prep.requirements)
+    python = _prep_python(plugin) if own_env else sys.executable
     id_list = _ids(ids)
     values = {"prefix": str(plugin.prefix) if plugin.prefix else "", "source": str(plugin.source),
               "library": str(plugin.library), "python": python, "out": str(out_dir),
@@ -457,7 +463,8 @@ def prepare(name: str, *, gpkg: PathLike, forcing: PathLike, start: str, end: st
     cmd = fill(prep.command, values) + [str(a) for a in extra]
     run_file = out_dir / RUN_FILE
     before = _stat(run_file)
-    run_streaming(cmd, cwd=out_dir, log=out_dir / "prepare.log")
+    run_streaming(cmd, cwd=out_dir, log=out_dir / "prepare.log",
+                  unset=_GEO_DATA_VARS if own_env else ())
     after = _stat(run_file)
     if after is None:
         raise PluginError(f"{name}'s prepare command finished but wrote no {RUN_FILE} in "

@@ -363,6 +363,28 @@ def test_wrapper_build_env_without_value_warns(plugins_home, fake_repo, fake_nge
     assert plugin.wrapper_class is None
 
 
+@pytest.mark.parametrize("own_env", [True, False])
+def test_prepare_drops_proj_data_only_in_own_env(installed_fake, hf_gpkg, tmp_path, monkeypatch,
+                                                 own_env):
+    """Conda points PROJ_DATA and GDAL_DATA at its own files; a separate prep environment has
+    its own PROJ and GDAL, which can reject them. A prepare in this Python still needs them."""
+    names = ("PROJ_DATA", "PROJ_LIB", "GDAL_DATA")
+    for name in names:
+        monkeypatch.setenv(name, "/elsewhere/share")
+    monkeypatch.setenv("KEPT", "yes")
+    if own_env:
+        data = json.loads((installed_fake.folder / "ngen-plugin.json").read_text())
+        (installed_fake.folder / "requirements.txt").write_text("")
+        edit_plugin_file(installed_fake.folder,
+                         prepare=dict(data["prepare"], requirements="requirements.txt"))
+    plugins.prepare("fake", gpkg=hf_gpkg, forcing=hf_gpkg, start="a", end="b", out=tmp_path / "run")
+    assert (installed_fake.folder / "venv").is_dir() == own_env
+    env = json.loads((tmp_path / "run" / "prep-args.json").read_text())["env"]
+    assert [n for n in names if n in env] == ([] if own_env else list(names))
+    assert env["KEPT"] == "yes"
+    assert os.environ["PROJ_DATA"] == "/elsewhere/share"    # the caller's environment is untouched
+
+
 def test_prep_env_rebuilt_when_python_changes(installed_fake, hf_gpkg, tmp_path):
     folder = installed_fake.folder
     def set_python(version):
