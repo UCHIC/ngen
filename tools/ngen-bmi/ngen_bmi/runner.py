@@ -36,6 +36,11 @@ _FEATURE_FOR_FORMULATION = {
 # set_initial_bmi_parameters); left alone, the run would silently use the default.
 _SKIPPED = re.compile(r"Skipping parameter: *(\S+)|Cannot pass .*?, skipping *(\S+)")
 
+# Written through ngen's logger ("WARNING: WARN: ...") or straight to stderr ("WARN: ...").
+# Several can share a line, when ngen's streams mix.
+_UNIT_WARNING = re.compile(r'Unit conversion unsuccessful - Returning unconverted value! '
+                           r'\("(.*?)"\)')
+
 # ngen.log's sign that t-route could not be loaded (Routing_Py_Adapter.cpp).
 # Not any Python traceback: a model or t-route may print one for an error it
 # handles. A t-route error it does not handle makes ngen exit non-zero.
@@ -145,6 +150,26 @@ def check_features(ngen: Path, needed: Sequence[str]) -> None:
 def scan_log(text: str) -> List[str]:
     """Parameter names ngen logged as skipped."""
     return [a or b for a, b in _SKIPPED.findall(text)]
+
+
+def scan_unit_warnings(text: str) -> List[str]:
+    """The distinct reasons ngen gave for failed unit conversions, in order.
+
+    ngen does not stop on one: the unconverted value is used. A build with
+    ``NGEN_QUIET=ON`` logs none of them. See :func:`routine_unit_warning`.
+    """
+    return list(dict.fromkeys(_UNIT_WARNING.findall(text)))
+
+
+def routine_unit_warning(message: str) -> bool:
+    """Whether ``message`` (of :func:`scan_unit_warnings`) is one that ordinary runs log too.
+
+    ngen asks for each ``output_variables`` value it writes in units "1", which fails for every
+    variable with units, and some models give "none" as the units of an input. The first cannot
+    be told from a value with units going into a dimensionless input, so these are not proof
+    that all is well.
+    """
+    return message.endswith(" to 1") or message == "Unable to parse out_units value none"
 
 
 def routing_failure(text: str) -> Optional[str]:
@@ -271,6 +296,14 @@ class RunResult:
 
     def __repr__(self) -> str:
         return f"<RunResult {self.run_dir}>"
+
+    def unit_warnings(self) -> List[str]:
+        """The unit conversion failures in ``ngen.log`` (see :func:`scan_unit_warnings`)."""
+        found: Dict[str, None] = {}
+        with open(self.log, errors="replace") as fh:    # one per step and variable: can be huge
+            for line in fh:
+                found.update(dict.fromkeys(scan_unit_warnings(line)))
+        return list(found)
 
     def catchment_ids(self) -> List[str]:
         return sorted(p.stem for p in self.run_dir.glob("cat-*.csv"))

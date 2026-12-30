@@ -18,18 +18,19 @@ import sys
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Union
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Union
 
 from .. import registry as builtin_registry
 from .. import runner
-from .chain import chain, parse_fill
+from .chain import (ChainFiles, ChainResult, ChainSource, chain, check_base, parse_fill,
+                    single_module, slug)
 from .commands import fill, fill_one, run_streaming
 from .runspec import RunSpec, _ids
 from .schema import PLUGIN_FILE, RUN_FILE, PluginError, PluginFile, PluginWarning, json_schema, \
     load_plugin_file
 
 __all__ = ["INSTALL_RECORD", "NAME_PATTERN", "Plugin", "plugins_dir", "install", "installed", "get", "remove",
-           "schema", "prepare", "bmi_type_problem", "builtin_names", "copied_files"]
+           "schema", "prepare", "chain_run", "bmi_type_problem", "builtin_names", "copied_files"]
 
 PathLike = Union[str, Path]
 INSTALL_RECORD = "install.json"
@@ -406,7 +407,8 @@ def prepare(name: str, *, gpkg: PathLike, forcing: PathLike, start: str, end: st
             base: Optional[PathLike] = None, feed: Optional[str] = None,
             base_root: Optional[PathLike] = None, drop: Sequence[str] = (),
             fill_zero: Sequence[str] = (), routing: Optional[PathLike] = None,
-            drop_params: Sequence[str] = ()) -> RunSpec:
+            drop_params: Sequence[str] = (),
+            mapping: Optional[Mapping[str, str]] = None) -> RunSpec:
     """Run plugin ``name``'s prepare command in ``out`` and return the run it wrote.
 
     Relative ``gpkg``, ``forcing`` and ``out`` are taken from the current
@@ -417,23 +419,28 @@ def prepare(name: str, *, gpkg: PathLike, forcing: PathLike, start: str, end: st
     With ``base`` and ``feed``, the plugin is then chained into the base
     realization's bmi_multi before the ``feed`` module (see
     :func:`ngen_bmi.plugins.chain.chain` for ``base_root``, ``drop``,
-    ``fill_zero``, ``routing`` and ``drop_params``); the run returned is the chained one and
-    ``chain-report.txt`` in ``out`` says what was changed.
+    ``fill_zero``, ``routing``, ``drop_params`` and ``mapping``, which replaces the plugin's
+    ``chain.provides``); the run returned is the chained one and ``chain-report.txt`` in
+    ``out`` says what was changed.
     """
     chained = base is not None or feed is not None
     if chained and (base is None or feed is None):
         raise PluginError("chaining needs both a base realization (--base) and the module the "
                           "plugin feeds (--feed)")
     if not chained and (base_root is not None or drop or fill_zero or routing is not None
-                        or drop_params):
-        raise PluginError("--base-root, --drop, --fill-zero, --routing and --drop-params are for "
-                          "chaining; give a base realization (--base) and the module to feed "
-                          "(--feed)")
+                        or drop_params or mapping is not None):
+        raise PluginError("--map, --base-root, --drop, --fill-zero, --routing and --drop-params "
+                          "are for chaining; give a base realization (--base) and the module to "
+                          "feed (--feed)")
     fills = [parse_fill(f) for f in fill_zero]     # bad specs fail before the prepare command
     plugin = get(name)
-    if chained and plugin.file.chain is None:
-        raise PluginError(f"plugin {name!r} has no 'chain' section in its plugin file, so it "
-                          "cannot be chained into a base realization")
+    if chained and plugin.file.chain is None and not mapping:
+        raise PluginError(f"plugin {name!r} has no 'chain' section in its plugin file, so say "
+                          "which inputs of the --feed module its outputs supply: --map "
+                          "INPUT=OUTPUT")
+    if chained:     # a mistake in the names should not cost a prepare run
+        check_base(base, ChainSource.from_plugin(plugin), feed, mapping=mapping, drop=drop,
+                   drop_params=drop_params)
     prep = plugin.file.prepare
     if prep is None:
         raise PluginError(f"plugin {name!r} has no prepare command; make the run folder yourself "
@@ -461,8 +468,67 @@ def prepare(name: str, *, gpkg: PathLike, forcing: PathLike, start: str, end: st
     run = RunSpec.load(out_dir)
     if not chained:
         return run
-    return chain(run, plugin, base, feed, base_root=base_root, drop=drop, fill_zero=fills,
-                 routing=routing, gpkg=values["gpkg"], drop_params=drop_params).run
+    return chain(run, ChainSource.from_plugin(plugin), base, feed, mapping=mapping,
+                 base_root=base_root, drop=drop, fill_zero=fills, routing=routing,
+                 gpkg=values["gpkg"], drop_params=drop_params).run
+
+
+# --- chain ---------------------------------------------------------------------------------------
+
+def _source_run(source: PathLike, gpkg: Optional[PathLike], ids: Union[str, Sequence[str], None],
+                root: Optional[PathLike]) -> RunSpec:
+    """The run ``source`` names: a run folder, a run file, or a realization with ``gpkg``."""
+    path = Path(source).expanduser().resolve()
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise PluginError(f"{path}: not a readable JSON file: {e}") from None
+        if isinstance(data, dict) and "global" in data:
+            if gpkg is None:
+                raise PluginError(f"{path} is a realization, so its hydrofabric is needed too: "
+                                  "--gpkg (and --ids for some catchments only)")
+            try:
+                return RunSpec.from_files(realization=path, gpkg=gpkg, ids=ids, root=root)
+            except (OSError, ValueError) as e:
+                raise PluginError(f"{gpkg}: {e}") from None
+    given = [flag for flag, value in (("--gpkg", gpkg), ("--ids", ids), ("--root", root))
+             if value is not None]
+    if given:
+        raise PluginError(f"{', '.join(given)}: only for a realization; {path} is a run folder or "
+                          "run file, which says these itself")
+    return RunSpec.load(path)
+
+
+def chain_run(source: PathLike, base: PathLike, feed: str, *,
+              mapping: Optional[Mapping[str, str]] = None, gpkg: Optional[PathLike] = None,
+              ids: Union[str, Sequence[str], None] = None, root: Optional[PathLike] = None,
+              base_root: Optional[PathLike] = None, drop: Sequence[str] = (),
+              fill_zero: Sequence[str] = (), routing: Optional[PathLike] = None,
+              drop_params: Sequence[str] = ()) -> ChainResult:
+    """Chain the model of any working run into ``base``'s bmi_multi, before the ``feed`` module.
+
+    ``source`` is a run folder, a run file, or a realization that runs the model
+    alone; no plugin is needed. A realization needs ``gpkg``, and takes ``ids``
+    and ``root`` (ngen's working folder for it, default the folder holding it).
+    ``mapping`` is ``{input of feed: output of the model}``; without it, the
+    ``chain.provides`` of the installed plugin with the model's type name is
+    used. The other options are :func:`ngen_bmi.plugins.chain.chain`'s.
+
+    Only new files are written, in the source's run folder:
+    ``realization_<model>_<feed>.json``, ``ngen-run_<model>_<feed>.json`` (pass it
+    to ``Project.from_run`` or ``plugin run``) and ``chain-report_<model>_<feed>.txt``.
+    The source's realization and ``ngen-run.json`` are not changed.
+    """
+    run = _source_run(source, gpkg, ids, root)
+    model_type = str(single_module(run)["params"]["model_type_name"])
+    plugin = next((p for p in installed().values() if model_type.lower() in p.match_names()), None)
+    model = ChainSource.from_plugin(plugin) if plugin is not None else \
+        ChainSource(slug(model_type), frozenset({model_type.lower()}), None)
+    name = f"{model.name}_{slug(feed)}"
+    files = ChainFiles(f"ngen-run_{name}.json", f"chain-report_{name}.txt")
+    return chain(run, model, base, feed, mapping=mapping, files=files, base_root=base_root,
+                 drop=drop, fill_zero=fill_zero, routing=routing, drop_params=drop_params)
 
 
 def _stat(path: Path) -> Optional[tuple]:

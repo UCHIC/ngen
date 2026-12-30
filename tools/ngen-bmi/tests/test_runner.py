@@ -28,6 +28,35 @@ def test_scan_log():
     assert scan_log("all good\n") == []
 
 
+UNIT_WARNING = 'Unit conversion unsuccessful - Returning unconverted value! ("{}")'
+
+
+def test_scan_unit_warnings():
+    m_s, kelvin = "Unable to convert m/s to K", 'Unable to process empty units value for "" "m"'
+    first, second = UNIT_WARNING.format(m_s), UNIT_WARNING.format(kelvin)
+    # Both forms ngen writes: through its logger, and straight to stderr (where lines can merge).
+    log = f"start\nWARNING: WARN: {first}\nWARN: {second}WARN: {first}\nother\nWARN: {first}\n"
+    assert runner.scan_unit_warnings(log) == [m_s, kelvin]
+    assert runner.scan_unit_warnings("all good\n") == []
+
+
+@pytest.mark.parametrize("message, routine", [
+    ("Unable to convert m hr-1 to 1", True),             # writing an output_variables column
+    ("Unable to parse out_units value none", True),      # an input without units
+    ("Unable to convert m hr-1 to K", False),
+    ("Unable to convert m to 1e-3 kg", False),
+    ("Unable to parse in_units value furlong", False),
+])
+def test_routine_unit_warning(message, routine):
+    assert runner.routine_unit_warning(message) is routine
+
+
+def test_run_result_unit_warnings(tmp_path):
+    log = f"\udcff\nWARN: {UNIT_WARNING.format('Unable to convert m to K')}\n" * 2
+    (tmp_path / "ngen.log").write_text(log, errors="surrogateescape")
+    assert runner.RunResult(tmp_path).unit_warnings() == ["Unable to convert m to K"]
+
+
 def test_find_ngen(fake_ngen, monkeypatch, tmp_path):
     assert find_ngen() == fake_ngen
     assert find_ngen(fake_ngen) == fake_ngen

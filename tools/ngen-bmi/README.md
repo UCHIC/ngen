@@ -472,7 +472,7 @@ result = p.run("runs/ueb-rho300")
 - **Several plugins.** Any number can be installed side by side. Their `model_type_name`s and aliases
   must differ (ignoring case) from each other's and from the built-in models'; `install` refuses a
   clash. Python wrappers are all installed into the environment that runs `ngen-bmi`, so their
-  dependencies must be compatible. `prepare --base` chains one plugin into a run.
+  dependencies must be compatible. A chained run holds one of them (below).
 - **Run files.** `prepare` runs the plugin's preparation command in `out`, which writes
   `ngen-run.json`: the realization, the hydrofabric, and `"all"` or the lists of catchments and
   nexuses. `Project.from_run(folder or RunSpec)` loads it; `RunSpec.from_files(realization=...,
@@ -488,12 +488,14 @@ result = p.run("runs/ueb-rho300")
   realization has a module for the plugin with an existing `library_file`, that every run
   catchment's `init_config` exists, and that every catchment's parameter file opens and has every
   catalog key. All problems are reported together, before ngen starts.
-- **Terminal.** `ngen-bmi plugin install|list|check|prepare|run|schema|remove`, and the Make
-  targets `plugin-install`, `plugin-prepare`, `plugin-run`, `plugin-list`.
-- **Chaining into a base realization.** A plugin whose file has a `chain` section can be put in
-  front of a model of an existing realization (e.g. NGIAB's SLOTH + Noah-OWP + CFE) at prepare
-  time. The plugin declares which downstream inputs, by standard name, its outputs can supply;
-  UEB's says its `SWIT` can be CFE's precipitation:
+- **Terminal.** `ngen-bmi plugin install|list|check|prepare|chain|run|schema|remove`, and the Make
+  targets `plugin-install`, `plugin-prepare`, `plugin-chain`, `plugin-run`, `plugin-list`.
+- **Chaining any working run.** `plugin chain` puts the model of a run that already works into an
+  existing realization (the base), just before the module it feeds. See
+  [Chaining a model into a base realization](#chaining-a-model-into-a-base-realization).
+- **Chaining while preparing.** `plugin prepare --base R --feed M` prepares a plugin's run and chains
+  it in one step. Without `--map`, the plugin file's `chain` section says which downstream inputs
+  its outputs can supply; UEB's says its `SWIT` can be CFE's precipitation:
 
   ```json
   "chain": { "provides": { "atmosphere_water__liquid_equivalent_precipitation_rate": "SWIT" } }
@@ -510,8 +512,8 @@ result = p.run("runs/ueb-rho300")
   ```
 
   After the plugin's own prepare, the plugin's module goes into the base's global `bmi_multi`
-  just before `--feed`, and each `provides` input of that module is mapped to the plugin's
-  output; what supplied it before is reported (`CFE ...: QINSUR (NoahOWP) -> SWIT (ueb)`).
+  just before `--feed`, and each `provides` (or `--map`) input of that module is mapped to the
+  plugin's output; what supplied it before is reported (`CFE ...: QINSUR (NoahOWP) -> SWIT (ueb)`).
   `--drop` removes modules (default: keep all). An input left without a source is an error that
   lists it, unless `--fill-zero INPUT[=VARIABLE]:UNITS` gives it a constant 0 from the base's
   SLOTH module (`VARIABLE` defaults to `sloth_<INPUT>`; ngen converts from `UNITS`; with Make,
@@ -531,11 +533,12 @@ result = p.run("runs/ueb-rho300")
   folder has no symlinks. The base's t-route YAML, or `--routing YAML`, is copied into the run
   folder (`troute_<plugin>_<feed>.yaml`) with its input paths made absolute. The result is
   `realization_<plugin>_<feed>.json`, loaded with `Project` before `ngen-run.json` is pointed at
-  it and at `--gpkg` (on any failure the new files are removed); the plugin-only realization
+  it and at `--gpkg` (if chaining fails, the files are left as
+  the plugin's prepare wrote them); the plugin-only realization
   stays, and `chain-report.txt` lists every change.
-  `plugins.prepare(..., base=, feed=, drop=, fill_zero=, routing=, base_root=)` does the same.
-  Limits: a standard name says *what* a variable is, not that it is physically the right input,
-  which is the plugin author's claim; unit conversion depends on the model reporting its units
+  `plugins.prepare(..., base=, feed=, mapping=, drop=, fill_zero=, routing=, base_root=)` does the
+  same. Limits: a standard name says *what* a variable is, not that it is physically the right
+  input, which is the plugin author's claim (yours, with `--map`); unit conversion depends on the model reporting its units
   to ngen correctly. Only a global `bmi_multi` base, one plugin and input renaming are supported
   (no per-catchment realizations, time step changes or feeding several modules). `plugin
   check` also checks that every other module's `init_config` exists for every catchment.
@@ -546,6 +549,80 @@ result = p.run("runs/ueb-rho300")
   plugin installed, ueb_bmi at `UEB_BMI_SRC` (default `~/ueb_bmi`), `data/gage-10109001` and the
   baseline in `data/gage-10109001-ueb-baseline`; it skips otherwise, and `test-ngen-bmi` leaves
   it out. `NGEN_LEAN_BIN=<ngen built without BMI C, Fortran and Python>` adds a run with that ngen.
+
+### Chaining a model into a base realization
+
+`ngen-bmi plugin chain` connects a model's output to an input of a model in another realization. You
+choose the target and the mapping for each run. The model needs only
+
+1. a BMI that your ngen build can load, and
+2. a **working realization** that runs this model alone: one global formulation holding one model
+   (SLOTH counts as one) and no `catchments` block, with its config files, forcing and hydrofabric.
+
+How that realization was made does not matter, and no `ngen-plugin.json` is needed.
+
+```sh
+# No ngen-plugin.json: point at the realization
+ngen-bmi plugin chain --from mymodel/realization.json --gpkg basin.gpkg \
+    --base realization.json --feed lasam --map precipitation_rate=SWIT
+
+# A prepared run folder of an installed plugin; mapping from its chain.provides
+ngen-bmi plugin chain --from runs/ueb --base realization.json --feed cfe
+
+# make -C commands plugin-chain FROM=... BASE=... FEED=... [MAP="INPUT=OUTPUT ..."] [GPKG=...] ...
+```
+
+```python
+result = plugins.chain_run("mymodel/realization.json", "realization.json", "lasam",
+                           mapping={"precipitation_rate": "SWIT"}, gpkg="basin.gpkg")
+Project.from_run(result.run_file).run("runs/mymodel-lasam")
+```
+
+- **`--from`** is a run folder, a run file or a realization. A realization needs `--gpkg`, and takes
+  `--ids` (default: all catchments) and `--root`, the folder ngen runs it from, when its relative
+  paths do not start in its own folder.
+- **`--map INPUT=OUTPUT`** can be repeated. `INPUT` is the fed model's own BMI input name, a key of its
+  `variables_names_map`; `OUTPUT` is the BMI output name of the model being chained. Any `--map`
+  replaces the plugin file's `chain.provides` completely. With neither, the error lists the inputs
+  and outputs to choose from.
+- `--base-root`, `--drop`, `--fill-zero`, `--routing` and `--drop-params` work as for
+  `plugin prepare --base` (above). The time and forcing are those of the `--from` run, so its forcing
+  must also hold the variables the remaining base models read.
+
+**An input the target does not map is an error.** ngen silently ignores an input that a model does not
+have, so a typing mistake would give a run that succeeds unchained. If the input is real but the base
+realization does not map it, add `"INPUT": "INPUT"` to that model's `variables_names_map` in the
+base; this changes nothing there, and `chain` then accepts it.
+
+**An output the realization does not list is a warning**, "could not verify". If the model has no such
+output, ngen stops at startup or, if another model has an output of that name, silently uses that
+model's. To check, add the output to the `output_variables` of the model's own realization and run it
+alone. In `chain.provides`, an unlisted output is an error.
+
+**Two sources of one name.** An output that a remaining base model or the forcing also provides is
+refused. ngen itself stops if two models have an output of the same name, and it may be the first to
+notice when the realizations do not list them. In both cases rename the output in the
+`variables_names_map` of the model's own realization (`"SWIT": "snow_swit"`); keep using the BMI name
+in `--map`, `chain` follows the renaming.
+
+**Files written.** All go into the `--from` run's folder (`--root` for a realization), because the
+model's config files may hold paths relative to it: `realization_<model>_<feed>.json`,
+`ngen-run_<model>_<feed>.json` (run it with `ngen-bmi plugin run <that file>`),
+`chain-report_<model>_<feed>.txt` and, with routing, `troute_<model>_<feed>.yaml`. The model's own
+realization and `ngen-run.json` are not changed, so chains to several targets can sit side by side.
+Repeating a chain replaces its files; if it fails, the earlier ones stay as they were. `<model>` is
+the installed plugin's name, else the `model_type_name`. `plugin prepare --base` uses the same
+realization name, so chaining the same pair again in a folder it prepared also changes what that
+folder's `ngen-run.json` runs; the report says so.
+
+**What is not checked.** Whether the mapping makes physical sense (rain, or rain plus melt?), and
+whether the units can be converted. ngen does not stop on units it cannot convert: it uses the
+unconverted values. `plugin run` therefore reads `ngen.log` after the run and prints the failed
+conversions. Two kinds are printed only as a note, since ordinary runs log them too: `to 1`, from
+writing `output_variables`, and `out_units value none`, from a model that gives no units for an input.
+An ngen built with `NGEN_QUIET=ON`, as `docker/ngen.dockerfile` does, logs none of them, and
+`plugin run` says so. In Python, use `result.unit_warnings()`. Relative paths *inside* the base
+models' config files are not changed.
 
 ## Install, test and the worked example (devcontainer)
 

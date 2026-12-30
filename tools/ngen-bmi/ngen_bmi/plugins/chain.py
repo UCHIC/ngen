@@ -1,16 +1,15 @@
-"""Chaining a plugin into a base realization (``ngen-bmi plugin prepare ... --base R --feed M``).
+"""Chaining a model into a base realization (``ngen-bmi plugin chain``, ``plugin prepare --base``).
 
-The plugin's prepare command writes a run folder for the plugin alone. :func:`chain`
-then puts the plugin's module into the base realization's global ``bmi_multi``,
-just before the ``feed`` module, and maps each input the plugin's
-``chain.provides`` names (a standard name, as in ``variables_names_map``) to the
-plugin's output. Nothing here knows a particular plugin: the plugin file says
-what its outputs can feed; SLOTH, which is part of ngen, is the only model this
-module knows by name (it supplies the constant-0 inputs of ``--fill-zero``).
+The model comes from a run folder or realization that runs it alone; whether it has
+a plugin file does not matter (:class:`ChainSource`). :func:`chain` puts its module
+into the base realization's global ``bmi_multi``, just before the ``feed`` module,
+and maps inputs of that module to the model's outputs: the user's mapping, else the
+plugin file's ``chain.provides``. Nothing here knows a particular model, except
+SLOTH, which is part of ngen (it supplies the constant-0 inputs of ``--fill-zero``).
 
-What it does not do: per-catchment realizations, feeding several modules, more
-than one plugin, or anything beyond renaming inputs (time steps, unit claims and
-the physical fit of an output to an input are the plugin author's).
+What it does not do: per-catchment realizations, feeding several modules, chaining
+more than one model, or anything beyond renaming inputs (time steps, units and the
+physical fit of an output to an input are up to whoever gives the mapping).
 """
 
 from __future__ import annotations
@@ -22,15 +21,17 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import (Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple,
-                    Union)
+from typing import (Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple,
+                    Optional, Sequence, Set, Tuple, Union)
 
 from .. import registry as builtin_registry
+from ..localize import find_library
 from ..realization import NOT_A_PATH, absolutize, get_at, iter_modules, resolve_id
 from .runspec import RunSpec
 from .schema import RUN_FILE, PluginError, PluginWarning
 
-__all__ = ["REPORT_FILE", "Fill", "ChainResult", "parse_fill", "chain"]
+__all__ = ["REPORT_FILE", "ChainFiles", "ChainResult", "ChainSource", "Fill", "chain", "parse_fill",
+           "parse_mapping"]
 
 PathLike = Union[str, Path]
 REPORT_FILE = "chain-report.txt"
@@ -74,6 +75,48 @@ def parse_fill(spec: str) -> Fill:
     return Fill(name, variable, units)
 
 
+def parse_mapping(specs: Iterable[str]) -> Dict[str, str]:
+    """``--map INPUT=OUTPUT`` values as ``{INPUT: OUTPUT}``, split at the first ``=``.
+
+    ``INPUT`` is the fed model's own input (a key of its ``variables_names_map``),
+    ``OUTPUT`` the BMI output of the model being chained.
+    """
+    mapping: Dict[str, str] = {}
+    for spec in specs:
+        name, _, output = (part.strip() for part in spec.partition("="))
+        if not name or not output:
+            raise ValueError(f"--map {spec!r}: expected INPUT=OUTPUT")
+        if name in mapping:
+            raise ValueError(f"--map {spec!r}: {name} is already mapped to {mapping[name]}")
+        mapping[name] = output
+    return mapping
+
+
+@dataclass(frozen=True)
+class ChainSource:
+    """The model being chained: all :func:`chain` needs to know about it.
+
+    A plugin is not required, so a model without an ``ngen-plugin.json`` takes the same path.
+    """
+
+    name: str                              #: used in file names and messages
+    match_names: FrozenSet[str]            #: lower-cased model_type_names of its module
+    provides: Optional[Dict[str, str]]     #: the plugin's ``chain.provides``, or None
+
+    @classmethod
+    def from_plugin(cls, plugin) -> "ChainSource":
+        section = plugin.file.chain
+        return cls(plugin.name, frozenset(plugin.match_names()),
+                   dict(section.provides) if section is not None else None)
+
+
+class ChainFiles(NamedTuple):
+    """Names of the run file and the report :func:`chain` writes in the run folder."""
+
+    run: str = RUN_FILE
+    report: str = REPORT_FILE
+
+
 @dataclass
 class ChainResult:
     """The chained run: its run file, the realization written, and what was changed."""
@@ -82,6 +125,7 @@ class ChainResult:
     realization: Path
     report: List[str] = field(default_factory=list)
     routing: Optional[Path] = None
+    run_file: Optional[Path] = None
 
 
 # ------------------------------------------------------------------ helpers
@@ -139,6 +183,16 @@ def _declared_outputs(module: Dict) -> Set[str]:
     return out
 
 
+def _alias(module: Dict, name: str) -> str:
+    """The name ngen knows the module's variable by: its ``variables_names_map`` entry, if any."""
+    return (module.get("params", {}).get("variables_names_map") or {}).get(name, name)
+
+
+def _exposed_outputs(module: Dict) -> Set[str]:
+    """The declared outputs under the names other modules get them by."""
+    return {_alias(module, name) for name in _declared_outputs(module)}
+
+
 def _matches(selector: str, module: Dict, registry: Dict[str, Dict]) -> bool:
     """``selector`` (a model_type_name, or a built-in key such as ``noah``) names ``module``."""
     mtype = _mtype(module)
@@ -158,7 +212,7 @@ def _find(selector: str, modules: Sequence[Dict], registry: Dict[str, Dict], fla
     return found[0]
 
 
-def _plugin_module(realization: Dict, path: Path, names: Set[str], plugin_name: str) -> Dict:
+def _plugin_module(realization: Dict, path: Path, names: Iterable[str], plugin_name: str) -> Dict:
     """The plugin's module from the realization its prepare command wrote, as a bmi_multi module."""
     _refuse_catchments(realization, path, f"{plugin_name}'s realization")
     block = realization.get("global", {})
@@ -196,6 +250,74 @@ def _missing(paths: Sequence[str], root: Path, catchments: Sequence[str]) -> Lis
             if not path.is_file():
                 out.append(str(path))
     return out
+
+
+def _library_exists(library: str, root: Path) -> bool:
+    """Whether ngen, run from ``root``, would find ``library``.
+
+    As ngen does, the other extension is tried too, and one is appended to a name without any;
+    an absolute path from another environment counts if ``Project`` finds a local build of it.
+    """
+    path = Path(library).expanduser()
+    path = path if path.is_absolute() else root / path
+    if path.suffix in (".so", ".dylib"):
+        names = [path, path.with_suffix(".dylib" if path.suffix == ".so" else ".so")]
+    else:
+        names = [path, Path(f"{path}.so"), Path(f"{path}.dylib")]
+    if any(p.is_file() for p in names):
+        return True
+    return Path(library).is_absolute() and find_library(path.name) is not None
+
+
+def _model_only_realizations(folder: Path) -> List[Path]:
+    """The realizations in ``folder`` that hold one model, for an error message."""
+    found = []
+    for path in sorted(folder.glob("realization*.json")):
+        try:
+            block = json.loads(path.read_text(encoding="utf-8"))["global"]
+            if len(list(iter_modules(block))) == 1:
+                found.append(path)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue                                    # not a realization
+    return found
+
+
+def single_module(run: RunSpec) -> Dict:
+    """The one module of a model-only realization, with its files checked from ``run.folder``.
+
+    A realization with more modules (SLOTH counts) or a ``catchments`` block is refused.
+    """
+    path = run.realization
+    real = _read_json(path, "realization")
+    _refuse_catchments(real, path, "realization")
+    block = real.get("global", {})
+    refs = list(iter_modules(block))
+    if len(refs) != 1:
+        names = ", ".join(str(ref.model_type_name) for ref in refs) or "none"
+        alone = _model_only_realizations(run.folder)
+        ids = f" --ids {','.join(run.catchments)}" if run.catchments else ""
+        hint = "".join(f"\n  --from {p} --gpkg {run.catchment_data}{ids}" for p in alone)
+        hint = f"; in this folder:{hint}" if hint else ""
+        raise PluginError(f"realization {path} holds {len(refs)} models ({names}); chaining needs "
+                          f"one that runs the model alone. Pass the model-only realization{hint}")
+    module = {"name": refs[0].name, "params": get_at(block, refs[0].location)}
+    if not _mtype(module):
+        raise PluginError(f"realization {path}: its module has no model_type_name")
+    missing = _missing(_config_paths([module]), run.folder, _run_catchments(run))
+    library = module["params"].get("library_file")
+    if library and not _library_exists(str(library), run.folder):
+        missing.append(str(run.folder / str(library)))
+    forcing = block.get("forcing")
+    forcing_path = forcing.get("path") if isinstance(forcing, dict) else None
+    if forcing_path and not (run.folder / Path(str(forcing_path)).expanduser()).exists():
+        missing.append(str(run.folder / str(forcing_path)))
+    if missing:
+        raise PluginError(f"realization {path}: {len(missing)} of its files (init_config of the "
+                          f"run's catchments, library_file, forcing) are not there: "
+                          f"{', '.join(missing[:3])}. Its relative paths are taken from "
+                          f"{run.folder}; if ngen runs this realization from another folder, "
+                          "pass the realization with --root")
+    return module
 
 
 def _base_root(base_path: Path, modules: Sequence[Dict], catchments: Sequence[str],
@@ -243,7 +365,17 @@ def _time_text(time: Any) -> str:
             f"every {time.get('output_interval')} s")
 
 
-def _slug(text: str) -> str:
+def _forcing_text(realization: Dict, root: Path) -> str:
+    """The global forcing with its path resolved from ``root``: ``/a/f.nc, provider NetCDF``."""
+    forcing = realization.get("global", {}).get("forcing")
+    if not isinstance(forcing, dict) or not forcing:
+        return "none"
+    path = forcing.get("path")
+    parts = [str((root / Path(str(path)).expanduser()).resolve())] if path else []
+    return ", ".join(parts + [f"{k} {v}" for k, v in sorted(forcing.items()) if k != "path"])
+
+
+def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9_]+", "_", text.lower()).strip("_") or "base"
 
 
@@ -272,8 +404,9 @@ class _Base:
     modules: List[Dict]         # its modules (the list is replaced in ``multi`` at the end)
 
 
-def _load_base(base: PathLike, run: RunSpec, plugin, base_root: Optional[PathLike]) -> _Base:
-    """Read the base, make its relative paths absolute and check it can take the plugin."""
+def _load_base(base: PathLike, run: RunSpec, source: ChainSource,
+               base_root: Optional[PathLike]) -> _Base:
+    """Read the base, make its relative paths absolute and check it can take the source model."""
     path = Path(base).expanduser().resolve()
     real = _read_json(path, "base realization")
     relative = _global_multi(real, path)
@@ -282,24 +415,47 @@ def _load_base(base: PathLike, run: RunSpec, plugin, base_root: Optional[PathLik
     absolute = absolutize(real, root)
     multi = absolute["global"]["formulations"][0]
     modules: List[Dict] = multi.get("params", {}).get("modules", [])
-    if any(_mtype(m).lower() in plugin.match_names() for m in modules):
-        raise PluginError(f"the base realization already has a {plugin.file.bmi.model_type_name} "
-                          "module")
+    same = [_mtype(m) for m in modules if _mtype(m).lower() in source.match_names]
+    if same:
+        raise PluginError(f"the base realization already has a {same[0]} module")
     return _Base(path, real, absolute, root, multi, modules)
 
 
-def _load_plugin_module(run: RunSpec, plugin, provides: Dict[str, str]) -> Tuple[Dict, Dict]:
-    """The plugin's realization and its module, which must list every output ``provides`` names."""
-    plugin_real = _read_json(run.realization, f"{plugin.name}'s realization")
-    module = _plugin_module(plugin_real, run.realization, plugin.match_names(), plugin.name)
-    plugin_outputs = _declared_outputs(module)
-    bad = {k: v for k, v in provides.items() if v not in plugin_outputs}
-    if bad:
-        raise PluginError(f"{plugin.name}'s chain.provides names outputs its module does not list "
+def _load_source_module(run: RunSpec, source: ChainSource) -> Tuple[Dict, Dict]:
+    """The source's realization and its module."""
+    real = _read_json(run.realization, f"{source.name}'s realization")
+    return real, _plugin_module(real, run.realization, source.match_names, source.name)
+
+
+def _choose_mapping(mapping: Optional[Mapping[str, str]], source: ChainSource, module: Dict,
+                    feed_mod: Dict, notes: List[str]) -> Dict[str, str]:
+    """``{target input: source output}``: the user's ``mapping``, else the plugin's ``provides``.
+
+    An output the source's realization does not list is an error in ``provides`` (its author
+    can list it) but only a note in a user's mapping: a model may have more outputs.
+    """
+    listed = _declared_outputs(module) | _exposed_outputs(module)
+    chosen = dict(mapping) if mapping is not None else source.provides
+    if not chosen:
+        feed_map = feed_mod["params"].get("variables_names_map") or {}
+        raise PluginError(f"{source.name} has no 'chain' section in an installed plugin file, so "
+                          "say which inputs its outputs supply: --map INPUT=OUTPUT (mapping= in "
+                          f"Python). {_mtype(feed_mod)} maps the inputs: "
+                          f"{', '.join(sorted(feed_map)) or 'none'}. {source.name} lists the "
+                          f"outputs: {', '.join(sorted(_declared_outputs(module))) or 'none'}")
+    unlisted = {inp: out for inp, out in chosen.items() if out not in listed}
+    if unlisted and mapping is None:
+        raise PluginError(f"{source.name}'s chain.provides names outputs its module does not list "
                           f"(output_variables or main_output_variable: "
-                          f"{', '.join(sorted(plugin_outputs)) or 'none'}): "
-                          + ", ".join(f"{k} -> {v}" for k, v in bad.items()))
-    return plugin_real, module
+                          f"{', '.join(sorted(listed)) or 'none'}): "
+                          + ", ".join(f"{k} -> {v}" for k, v in unlisted.items()))
+    for out in sorted(set(unlisted.values())):
+        notes.append(f"could not verify that {source.name} has an output {out}: its realization "
+                     "does not list it. If it has none, ngen stops at startup or, if another "
+                     "model has an output of that name, silently uses that model's. To check, add "
+                     f"{out} to the output_variables of {source.name}'s realization and run it "
+                     "alone")
+    return chosen
 
 
 def _select_modules(modules: Sequence[Dict], registry: Dict[str, Dict], feed: str,
@@ -330,20 +486,67 @@ def _providers(value: str, modules: Sequence[Dict], declared: Dict[int, Set[str]
     return ", ".join(owners) if owners else "forcing or an undeclared output"
 
 
+def _refuse_ambiguous_outputs(values: Mapping[str, str], source: ChainSource,
+                              modules: Sequence[Dict], kept: Dict[int, Set[str]],
+                              forcing: Optional[Set[str]]) -> None:
+    """Refuse an output (``{output: name in ngen}``) that a kept module or the forcing also has."""
+    for out, value in values.items():
+        owners = [_mtype(modules[i]) for i, names in kept.items() if value in names]
+        if forcing is not None and value in forcing:
+            owners.append("the forcing")
+        if owners:
+            raise PluginError(f"{source.name}'s output {value} is also provided by "
+                              f"{', '.join(owners)}, so the input would not clearly come from "
+                              f"{source.name}; rename it in the variables_names_map of "
+                              f"{source.name}'s realization (\"{out}\": \"<new name>\")")
+
+
+def _refuse_unmapped_inputs(feed_mod: Dict, inputs: Iterable[str], source_name: str,
+                            by_user: bool) -> None:
+    """Refuse an input the feed module does not map already.
+
+    ngen ignores a mapped input the model does not have, so it may be a typing mistake, and
+    the run would succeed unchained.
+    """
+    feed_map = feed_mod["params"].get("variables_names_map") or {}
+    feed = _mtype(feed_mod)
+    for inp in inputs:
+        if inp not in feed_map:
+            hint = "" if by_user else (f" (it comes from {source_name}'s chain.provides; --map "
+                                       "INPUT=OUTPUT names another input)")
+            raise PluginError(f"{feed} maps no such input: {inp!r}{hint}. It maps: "
+                              f"{', '.join(sorted(feed_map)) or 'nothing'}. The input may be "
+                              f"valid but unmapped; if {feed} really has it, add "
+                              f"\"{inp}\": \"{inp}\" to its variables_names_map in the base "
+                              "realization, which changes nothing there")
+
+
+def check_base(base: PathLike, source: ChainSource, feed: str, *,
+               mapping: Optional[Mapping[str, str]] = None, drop: Sequence[str] = (),
+               drop_params: Sequence[str] = ()) -> None:
+    """The checks of :func:`chain` that need only the base, for use before the source has a run."""
+    path = Path(base).expanduser().resolve()
+    multi = _global_multi(_read_json(path, "base realization"), path)
+    modules = multi.get("params", {}).get("modules", [])
+    feed_i, _, _ = _select_modules(modules, builtin_registry.load_registry(), feed, drop,
+                                   drop_params)
+    inputs = mapping if mapping is not None else source.provides or {}
+    _refuse_unmapped_inputs(modules[feed_i], inputs, source.name, mapping is not None)
+
+
 def _rewire_feed(feed_mod: Dict, modules: Sequence[Dict], declared: Dict[int, Set[str]],
-                 provides: Dict[str, str], plugin_name: str, report: List[str]) -> None:
-    """Map each ``provides`` input of the feed module to the plugin's output."""
-    feed_map = feed_mod["params"].setdefault("variables_names_map", {})
-    all_inputs = {k for m in modules for k in (m["params"].get("variables_names_map") or {})}
-    for std, out in provides.items():
-        old = feed_map.get(std)
-        if old is None and std not in all_inputs:
-            raise PluginError(f"{plugin_name} provides {std!r}, but {_mtype(feed_mod)} maps no "
-                              f"such input and no module of the base uses it; {_mtype(feed_mod)} "
-                              f"maps: {', '.join(sorted(feed_map)) or 'nothing'}")
-        feed_map[std] = out
-        was = f"{old} ({_providers(old, modules, declared)})" if old is not None else "unmapped"
-        report.append(f"{_mtype(feed_mod)} {std}: {was} -> {out} ({plugin_name})")
+                 mapping: Mapping[str, str], module: Dict, source: ChainSource, by_user: bool,
+                 report: List[str]) -> None:
+    """Map each input of the feed module that ``mapping`` names to the source's output."""
+    _refuse_unmapped_inputs(feed_mod, mapping, source.name, by_user)
+    feed_map = feed_mod["params"].get("variables_names_map") or {}
+    feed = _mtype(feed_mod)
+    for inp, out in mapping.items():
+        old, value = feed_map[inp], _alias(module, out)
+        feed_map[inp] = value
+        by = source.name if value == out else f"{source.name}'s {out}"
+        report.append(f"{feed} {inp}: {old} ({_providers(old, modules, declared)}) -> {value} "
+                      f"({by})")
 
 
 def _module_order(modules: Sequence[Dict], dropped_i: Sequence[int], feed_i: int,
@@ -436,8 +639,8 @@ def _check_sources(plugin_name: str, unsatisfied: Sequence[_Open], unverified: S
                      + "; ngen fails if no earlier module provides it")
 
 
-def _build_realization(plugin_name: str, plugin_real: Dict, base: _Base, order: _Order,
-                       module: Dict, no_params_i: Sequence[int], report: List[str],
+def _build_realization(plugin_name: str, plugin_real: Dict, plugin_root: Path, base: _Base,
+                       order: _Order, module: Dict, no_params_i: Sequence[int], report: List[str],
                        notes: List[str]) -> Dict:
     """The chained realization: the plugin's time, forcing, output_root; the base's formulation."""
     base.multi["params"]["modules"] = [m for _, m in order]
@@ -455,6 +658,11 @@ def _build_realization(plugin_name: str, plugin_real: Dict, base: _Base, order: 
         (notes if step[0] != step[1] else report).append(
             line + (" (a different output interval: check the models' and t-route's time steps)"
                     if step[0] != step[1] else ""))
+    base_forcing = _forcing_text(base.real, base.root)
+    plugin_forcing = _forcing_text(plugin_real, plugin_root)
+    if base_forcing != plugin_forcing:
+        report.append(f"forcing: {plugin_name}'s ({plugin_forcing}) is used; the base's was "
+                      f"{base_forcing}")
     for i, m in order:
         if i in no_params_i:
             gone = m["params"].pop("model_params")
@@ -468,19 +676,35 @@ def _build_realization(plugin_name: str, plugin_real: Dict, base: _Base, order: 
     return out
 
 
+#: Called with a path just before writing it (see :func:`_restore_on_error`).
+_Keep = Callable[[Path], None]
+
+
 @contextmanager
-def _remove_on_error(written: List[Path]) -> Iterator[None]:
-    """Delete the files in ``written`` (appended to as they are created) if the block raises."""
+def _restore_on_error() -> Iterator[_Keep]:
+    """Undo the writes of the block if it raises: earlier contents come back, new files go.
+
+    The block calls the yielded function with each path just before writing it.
+    """
+    before: Dict[Path, Optional[bytes]] = {}
+
+    def keep(path: Path) -> None:
+        if path not in before:
+            before[path] = path.read_bytes() if path.exists() else None
+
     try:
-        yield
+        yield keep
     except BaseException:
-        for path in written:
-            path.unlink(missing_ok=True)
+        for path, content in before.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
         raise
 
 
 def _copy_routing(routing: Optional[PathLike], base: _Base, run: RunSpec, name: str, out: Dict,
-                  report: List[str], written: List[Path]) -> Optional[Path]:
+                  report: List[str], keep: _Keep) -> Optional[Path]:
     """Copy the t-route YAML into the run folder with absolute input paths; point ``out`` at it."""
     base_routing = base.absolute.get("routing")
     base_routing = base_routing if isinstance(base_routing, dict) else None
@@ -494,11 +718,11 @@ def _copy_routing(routing: Optional[PathLike], base: _Base, run: RunSpec, name: 
     if src.resolve() == routing_out.resolve():   # overwritten, or deleted on an error
         raise PluginError(f"t-route config {src} is the file chaining writes; copy it to another "
                           "name and pass that with --routing")
+    keep(routing_out)
     try:
         write_absolute_config(src, routing_out, base.root)
     except ValueError as e:
         raise PluginError(str(e)) from None
-    written.append(routing_out)     # only now: a bad src must not delete a file already there
     block = copy.deepcopy(base.real.get("routing")) if isinstance(base.real.get("routing"),
                                                                   dict) else {}
     block["t_route_config_file_with_path"] = f"./{routing_out.name}"
@@ -507,16 +731,38 @@ def _copy_routing(routing: Optional[PathLike], base: _Base, run: RunSpec, name: 
     return routing_out
 
 
-def _write_realization(run: RunSpec, out: Dict, name: str, gpkg: Optional[PathLike],
-                       notes: List[str], written: List[Path]) -> Tuple[Path, Dict]:
-    """Write the realization and check it loads; returns its path and the new run file's content.
+def _run_file_content(run: RunSpec, run_file: Path) -> Dict:
+    """What the chained run file starts from: the prepared one it replaces, else ``run`` itself.
+
+    A run file under another name is always made from ``run``: one left by an earlier chain may
+    hold other catchments or another hydrofabric.
+    """
+    if run_file.name == RUN_FILE and run_file.exists():
+        return _read_json(run_file, "run file")
+    return {"schema_version": 1, "realization": str(run.realization),
+            "catchment_data": str(run.catchment_data), "nexus_data": str(run.nexus_data),
+            "catchments": "all" if run.catchments is None else list(run.catchments),
+            "nexus": "all" if run.nexus is None else list(run.nexus)}
+
+
+def _also_used(run_file: Path, real_path: Path) -> bool:
+    """Whether the folder's ``ngen-run.json``, if it is not ``run_file``, runs ``real_path``."""
+    own = run_file.with_name(RUN_FILE)
+    if own == run_file or not own.is_file():
+        return False
+    used = _read_json(own, "run file").get("realization")
+    return isinstance(used, str) and (own.parent / used).resolve() == real_path.resolve()
+
+
+def _write_realization(run: RunSpec, out: Dict, real_path: Path, run_file: Path,
+                       gpkg: Optional[PathLike], notes: List[str], keep: _Keep) -> Dict:
+    """Write the realization and check it loads; returns the new run file's content.
 
     The realization is written and checked before the run file points at it.
     """
-    real_path = run.folder / f"realization_{name}.json"
-    written.append(real_path)
+    keep(real_path)
     real_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
-    run_json = _read_json(run.folder / RUN_FILE, "run file")
+    run_json = _run_file_content(run, run_file)
     run_json["realization"] = real_path.name
     if gpkg is not None:
         run_json["catchment_data"] = run_json["nexus_data"] = \
@@ -534,19 +780,22 @@ def _write_realization(run: RunSpec, out: Dict, name: str, gpkg: Optional[PathLi
         notes.append(f"the chained realization was not loaded with Project ({e})")
     else:
         Project.from_run(chained)
-    return real_path, run_json
+    return run_json
 
 
 # ------------------------------------------------------------------ chain
-def chain(run: RunSpec, plugin, base: PathLike, feed: str, *, base_root: Optional[PathLike] = None,
+def chain(run: RunSpec, source: ChainSource, base: PathLike, feed: str, *,
+          mapping: Optional[Mapping[str, str]] = None, files: ChainFiles = ChainFiles(), base_root: Optional[PathLike] = None,
           drop: Sequence[str] = (), fill_zero: Sequence[Union[str, Fill]] = (),
           routing: Optional[PathLike] = None, gpkg: Optional[PathLike] = None,
           drop_params: Sequence[str] = ()) -> ChainResult:
-    """Put ``plugin``'s module of the prepared ``run`` into ``base``'s bmi_multi, before ``feed``.
+    """Put ``source``'s module of the prepared ``run`` into ``base``'s bmi_multi, before ``feed``.
 
     ``feed``, ``drop`` (modules to remove) are model_type_names or built-in keys
-    (``cfe``, ``noah``). Each ``chain.provides`` input of ``feed`` is mapped to the
-    plugin's output, replacing what supplied it. An input left without a source
+    (``cfe``, ``noah``). ``mapping`` is ``{input of feed: output of source}``, both by
+    their BMI names; each input is mapped to the output, replacing what supplied it.
+    Without ``mapping`` the plugin's ``chain.provides`` is used; the two are never
+    merged. An input left without a source
     (its supplier was dropped) is an error unless ``fill_zero`` gives it a
     constant 0 from the base's SLOTH module. The base's paths are made absolute
     against ``base_root`` (default: the base's folder or its parent, whichever
@@ -556,27 +805,29 @@ def chain(run: RunSpec, plugin, base: PathLike, feed: str, *, base_root: Optiona
     ``drop_params`` names kept modules (not SLOTH) whose base ``model_params``
     are removed, so they run on their init_config values; other modules keep
     theirs, and the report lists them. ``gpkg`` becomes the run's hydrofabric.
-    ``realization_<plugin>_<feed>.json`` and ``chain-report.txt`` are written and
-    ``ngen-run.json`` points at them.
+    ``realization_<source>_<feed>.json`` is written with the report and the run file
+    ``files`` names (by default ``chain-report.txt``, and ``ngen-run.json``, which then
+    points at the chained realization). On an error every file is left as it was.
     """
-    provides = plugin.file.chain.provides if plugin.file.chain is not None else None
-    if not provides:
-        raise PluginError(f"plugin {plugin.name!r} has no 'chain' section in its plugin file, so "
-                          "it does not say which inputs its outputs can supply")
     fills = [f if isinstance(f, Fill) else parse_fill(f) for f in fill_zero]
     registry = builtin_registry.load_registry()
     report: List[str] = []
     notes: List[str] = []
 
-    base_info = _load_base(base, run, plugin, base_root)
-    plugin_real, module = _load_plugin_module(run, plugin, provides)
+    base_info = _load_base(base, run, source, base_root)
+    source_real, module = _load_source_module(run, source)
     report.append(f"base: {base_info.path} (relative paths from {base_info.root})")
 
     modules = base_info.modules
     feed_i, dropped_i, no_params_i = _select_modules(modules, registry, feed, drop, drop_params)
     feed_mod = modules[feed_i]
-    declared = {i: _declared_outputs(m) for i, m in enumerate(modules)}
-    _rewire_feed(feed_mod, modules, declared, provides, plugin.name, report)
+    declared = {i: _exposed_outputs(m) for i, m in enumerate(modules)}
+    chosen = _choose_mapping(mapping, source, module, feed_mod, notes)
+    _rewire_feed(feed_mod, modules, declared, chosen, module, source, mapping is not None, report)
+    supplied = {out: _alias(module, out) for out in chosen.values()}
+    forcing = _forcing_variables(source_real, run.folder)
+    _refuse_ambiguous_outputs(supplied, source, modules,
+                              {i: v for i, v in declared.items() if i not in dropped_i}, forcing)
 
     # Modules in order: the plugin's just before the feed, dropped ones gone.
     order = _module_order(modules, dropped_i, feed_i, module)
@@ -585,30 +836,40 @@ def chain(run: RunSpec, plugin, base: PathLike, feed: str, *, base_root: Optiona
 
     # Inputs left without a source: --fill-zero gives some a constant 0; the rest is an error
     # (certainly no source) or a note (maybe an undeclared output).
-    provided = set().union(*(_declared_outputs(m) for _, m in order))
-    forcing = _forcing_variables(plugin_real, run.folder)
+    provided = set(supplied.values()).union(*(_exposed_outputs(m) for _, m in order))
     unsatisfied, unverified = _unsourced_inputs(order, dropped_i, dropped_outputs, provided,
                                                 forcing)
     if fills:
         unsatisfied, unverified = _fill_zero(fills, order, provided, unsatisfied, unverified,
                                              report)
-    _check_sources(plugin.name, unsatisfied, unverified, forcing,
+    _check_sources(source.name, unsatisfied, unverified, forcing,
                    [modules[i] for i in dropped_i], notes)
 
-    name = f"{plugin.name}_{_slug(feed)}"
-    out = _build_realization(plugin.name, plugin_real, base_info, order, module, no_params_i,
-                             report, notes)
-    # On any failure the new files are removed, so the plugin-only run folder is left as it was.
-    written: List[Path] = []
-    with _remove_on_error(written):
-        routing_out = _copy_routing(routing, base_info, run, name, out, report, written)
-        real_path, run_json = _write_realization(run, out, name, gpkg, notes, written)
-
-    report.extend(f"warning: {n}" for n in notes)
-    report.append(f"realization: {real_path.name} "
-                  f"({run.realization.name} is the {plugin.name}-only one)")
-    (run.folder / REPORT_FILE).write_text("\n".join(report) + "\n", encoding="utf-8")
-    (run.folder / RUN_FILE).write_text(json.dumps(run_json, indent=2) + "\n", encoding="utf-8")
+    name = f"{source.name}_{slug(feed)}"
+    out = _build_realization(source.name, source_real, run.folder, base_info, order, module,
+                             no_params_i, report, notes)
+    real_path = run.folder / f"realization_{name}.json"
+    run_file, report_file = run.folder / files.run, run.folder / files.report
+    for path, what in ((run.realization, f"{source.name}'s realization"),
+                       (base_info.path, "the base realization")):
+        if path.resolve() == real_path.resolve():
+            raise PluginError(f"{what} {path} is the file chaining writes; rename or copy it, and "
+                              "pass that")
+    if _also_used(run_file, real_path):
+        notes.append(f"{run.folder / RUN_FILE} also uses {real_path.name}, which this chain "
+                     "replaces, so it now runs this chain too")
+    alone = run.realization.name if run.realization.parent == run.folder else run.realization
+    with _restore_on_error() as keep:
+        routing_out = _copy_routing(routing, base_info, run, name, out, report, keep)
+        run_json = _write_realization(run, out, real_path, run_file, gpkg, notes, keep)
+        report.extend(f"warning: {n}" for n in notes)
+        report.append(f"realization: {real_path.name} "
+                      f"({alone} is the {source.name}-only one)")
+        keep(report_file)
+        report_file.write_text("\n".join(report) + "\n", encoding="utf-8")
+        keep(run_file)
+        run_file.write_text(json.dumps(run_json, indent=2) + "\n", encoding="utf-8")
+        chained = RunSpec.load(run_file)
     for note in notes:
         warnings.warn(note, PluginWarning, stacklevel=2)
-    return ChainResult(RunSpec.load(run.folder), real_path, report, routing_out)
+    return ChainResult(chained, real_path, report, routing_out, run_file)

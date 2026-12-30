@@ -11,6 +11,24 @@ model into your home folder, prepares a run folder, sets parameters by name and 
 snow model ([UCHIC/ueb_bmi](https://github.com/UCHIC/ueb_bmi), branch `ngen-plugin`) is the
 worked example throughout.
 
+To run a model, and to chain it into another realization, only two things are required:
+
+1. a BMI model that your ngen build can load (§5), and
+2. a **working realization** that runs this model alone: one global formulation holding one model and
+   no `catchments` block, with its config files, forcing and hydrofabric.
+
+`ngen-plugin.json` and a prepare command are optional; they add convenience:
+
+| The model has | You can |
+| --- | --- |
+| a working realization only | run it (`plugin run --realization`) and chain it (`plugin chain`) |
+| + `ngen-plugin.json` with `bmi` | refer to it by name; BMI type and library checks at install |
+| + `build`, `prepare` | build it, and make runs for other basins and periods with one command |
+| + `parameters`, `wrapper` | set and check parameters by name (not used by chaining) |
+
+A realization alone serves only the basin and period it was made for, so a prepare command is
+recommended to model developers.
+
 For the realization settings of each BMI type, see [BMI_MODELS.md](BMI_MODELS.md).
 
 ## Before you start
@@ -86,7 +104,8 @@ The same steps as commands (`ngen-bmi` is installed with `ngen_bmi`). In the dev
 | --- | --- |
 | `ngen-bmi plugin install <repo or plugin file> [--prefix P] [--source DIR] [--no-build] [--no-wrapper]` | `plugin-install PLUGIN_SRC=... [PLUGIN_ARGS=...]` |
 | `ngen-bmi plugin prepare <name> --gpkg G --forcing F --start S --end E --out DIR [--ids ...] [-- extra]` | `plugin-prepare PLUGIN= GPKG= FORCING= START= END= OUT= [IDS=] [PREP_ARGS=]` |
-| `ngen-bmi plugin run [DIR] [--run-dir OUT] [--ngen PATH]`, or `--realization R --gpkg G [--ids ...] [--root DIR]` (`--root`: ngen's working folder, default the realization's folder) | `plugin-run RUN=... [RUN_DIR=...]` |
+| `ngen-bmi plugin chain --from <run folder, run file or realization> --base R --feed M [--map INPUT=OUTPUT ...] [--gpkg G] [--ids ...] [--root DIR]` and the chaining options of the [README](../tools/ngen-bmi/README.md#chaining-a-model-into-a-base-realization) | `plugin-chain FROM= BASE= FEED= [MAP="INPUT=OUTPUT ..."] [GPKG=] [IDS=] [SRC_ROOT=]` |
+| `ngen-bmi plugin run [DIR or run file] [--run-dir OUT] [--ngen PATH]`, or `--realization R --gpkg G [--ids ...] [--root DIR]` (`--root`: ngen's working folder, default the realization's folder) | `plugin-run RUN=... [RUN_DIR=...]` |
 | `ngen-bmi plugin list` | `plugin-list` |
 | `ngen-bmi plugin check <name or file> [run folder]`, `plugin schema`, `plugin remove <name>` | |
 
@@ -125,14 +144,17 @@ Each optional section adds one thing:
 | `parameters` | parameters settable by name (`set`), listed by `parameters()`, and checked before each run | ngen still runs the model, but `ngen_bmi` cannot change or check its parameters |
 | `codec` | a Python class that reads and writes a config format the built-in formats do not cover | |
 | `wrapper` | live mode: the model's Python BMI wrapper (§4) | config-only mode |
-| `chain` | `plugin prepare --base R --feed M` puts the model in front of other models in a realization `R` of yours: `provides` maps the standard input names its outputs can supply to those outputs | the plugin runs on its own |
+| `chain` | a default mapping for `plugin prepare --base R --feed M` and `plugin chain`, which put the model in front of a model `M` of a realization `R` of yours: `provides` maps the input names its outputs can supply to those outputs | give the mapping for each run: `--map INPUT=OUTPUT` |
 
 UEB's file is
 [`ngen-plugin.json`](https://github.com/UCHIC/ueb_bmi/blob/ngen-plugin/ngen-plugin.json) in
 ueb_bmi; it uses every section but `codec`. Its `chain` section,
 `{"provides": {"atmosphere_water__liquid_equivalent_precipitation_rate": "SWIT"}}`, lets UEB's
-rain plus snowmelt replace a downstream model's precipitation input (see "Chaining into a base
-realization" in [`tools/ngen-bmi/README.md`](../tools/ngen-bmi/README.md)). `ngen-bmi plugin schema` prints the JSON Schema (a copy
+rain plus snowmelt replace a downstream model's precipitation input (see "Chaining a model into a base
+realization" in [`tools/ngen-bmi/README.md`](../tools/ngen-bmi/README.md)). It is only a default: it
+suits models that use that input name, such as CFE and TOPMODEL, while LASAM's input is
+`precipitation_rate`, so a user gives `--map precipitation_rate=SWIT`, which replaces `provides`.
+`ngen-bmi plugin schema` prints the JSON Schema (a copy
 is [`ngen-plugin.schema.json`](../tools/ngen-bmi/ngen_bmi/plugins/ngen-plugin.schema.json)).
 
 **`name`** is a lowercase identifier that must differ from the other plugins and from `ngen_bmi`'s

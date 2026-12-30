@@ -13,6 +13,8 @@ gage's own realization (``data/gage-10109001/config/realization.json``) and rout
 so they also need a routing build (``install-troute configure-routing build``);
 ``UEB_CFE_REFERENCE`` (default ``runs/ueb-cfe-routed2``) is the hand-wired UEB -> CFE -> t-route
 run folder they compare against, skipped when missing.
+The LASAM test chains the same model into ``data/gage-10109001-casam``'s realization with a
+mapping given for the run; it needs the LASAM library (``extern/lgar-c/cmake_build``).
 """
 import json
 import os
@@ -29,6 +31,7 @@ from ngen_bmi import Project, find_ngen, plugins
 from ngen_bmi.plugins import RunSpec
 from ngen_bmi.registry import REPO_ROOT
 from ngen_bmi.routing import STREAM_OUTPUT_DIR, read_stream_output
+from ngen_bmi.runner import routine_unit_warning
 
 pytestmark = [pytest.mark.ngen, pytest.mark.ueb]
 
@@ -44,6 +47,7 @@ BASE = DATA / "config/realization.json"
 CHAIN_IDS = ["cat-2861379", "cat-2861380"]
 CHAIN_EXTRA = ["--synthetic"]                 # as the hand-wired reference run was prepared
 CHAIN_REFERENCE = Path(os.environ.get("UEB_CFE_REFERENCE", REPO_ROOT / "runs/ueb-cfe-routed2"))
+LASAM_DATA = REPO_ROOT / "data/gage-10109001-casam"
 # Read now: conftest points NGEN_PLUGINS_DIR at an empty folder for every test.
 USER_PLUGINS = plugins.plugins_dir()
 UEB_SOURCE = Path(os.environ.get("UEB_BMI_SRC", "~/ueb_bmi")).expanduser()
@@ -325,3 +329,44 @@ def test_chained_matches_hand_wired_reference(chained):
     ref = ref.set_index(["feature_id", "time"])["flow"]
     assert sorted(got.index) == sorted(ref.index)
     np.testing.assert_allclose(got.loc[ref.index].to_numpy(), ref.to_numpy(), rtol=0, atol=1e-9)
+
+
+# ------------------------------------------------------------------ chained by chain_run, own mapping
+def _lasam_missing():
+    from ngen_bmi.localize import find_library
+    configs = [LASAM_DATA / f"config/cat_config/CASAM/{cat}.input" for cat in CHAIN_IDS]
+    for path in (LASAM_DATA / "config/realization.json", *configs):
+        if not path.is_file():
+            return f"{path} is missing"
+    return None if find_library("liblasambmi.so") else "liblasambmi.so is not built"
+
+
+def test_ueb_chains_into_lasam(work, live):
+    """LASAM's input is not the one UEB's ``chain.provides`` names; the user maps it."""
+    missing = _lasam_missing()
+    if missing:
+        pytest.skip(missing)
+    run = plugins.prepare("ueb", gpkg=GPKG, forcing=FORCING, start=START, end=END,
+                          out=work / "lasam", ids=CHAIN_IDS, extra=CHAIN_EXTRA)
+    sources = (run.realization, run.folder / "ngen-run.json")
+    before = [path.read_bytes() for path in sources]
+    real = json.loads((LASAM_DATA / "config/realization.json").read_text())
+    del real["routing"]
+    real["global"]["formulations"][0]["params"]["output_variables"] = ["SWIT", "precipitation"]
+    base = work / "lasam-base.json"
+    base.write_text(json.dumps(real))
+    chained = plugins.chain_run(run.folder, base, "lasam", mapping={"precipitation_rate": "SWIT"},
+                                base_root=LASAM_DATA, drop=["noah"],
+                                fill_zero=["potential_evapotranspiration_rate:mm/h"])
+    assert chained.realization.name == "realization_ueb_lasam.json"
+    assert [path.read_bytes() for path in sources] == before
+    result = Project.from_run(chained.run_file).run(work / "lasam-run")
+    # Writing the two output_variables logs a failed conversion to "1" for each; nothing else may.
+    assert [m for m in result.unit_warnings() if not routine_unit_warning(m)] == []
+    assert result.catchment_ids() == CHAIN_IDS
+    for cat in CHAIN_IDS:
+        out = result.catchment(cat)
+        assert out["SWIT"].max() > 0
+        # ngen converts SWIT (m/hr) to LASAM's mm/h; LASAM reports the depth of the hour in m,
+        # so the two columns hold the same numbers (printed with 9 decimals).
+        np.testing.assert_allclose(out["precipitation"], out["SWIT"], rtol=0, atol=2e-9)

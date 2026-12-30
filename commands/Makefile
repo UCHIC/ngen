@@ -156,11 +156,15 @@ help:
 	@echo "  plugin-install      PLUGIN_SRC=<model repo with ngen-plugin.json, or a plugin file>"
 	@echo "                        builds the model and registers it; PLUGIN_ARGS=\"--no-build ...\" passes options"
 	@echo "  plugin-prepare      PLUGIN=<name> GPKG=... FORCING=... START=... END=... OUT=<run folder>"
-	@echo "                      chain into a base: BASE=<realization> FEED=<module> [BASE_ROOT=]"
-	@echo "                      [DROP=\"m ...\"] [FILL_ZERO=\"INPUT:UNITS ...\" (no spaces in units)] [ROUTING=<troute yaml>]"
-	@echo "                      [DROP_PARAMS=\"m ...\"] (drop those modules' base model_params)"
 	@echo "                        [IDS=\"cat-1 cat-2\"] [PREP_ARGS=\"<args for the model's prepare command>\"]"
-	@echo "  plugin-run          RUN=<run folder> [RUN_DIR=<output folder>]"
+	@echo "                      chain into a base: BASE=<realization> FEED=<module> [chain options]"
+	@echo "  plugin-chain        FROM=<run folder, run file or model-only realization> BASE=<realization> FEED=<module>"
+	@echo "                        chains any working model run, with or without a plugin file"
+	@echo "                        [GPKG=... [IDS=\"cat-1 cat-2\"] [SRC_ROOT=<ngen's folder>]] when FROM is a realization; [chain options]"
+	@echo "    chain options:      [MAP=\"INPUT=OUTPUT ...\"] [BASE_ROOT=] [DROP=\"m ...\"] [ROUTING=<troute yaml>]"
+	@echo "                        [FILL_ZERO=\"INPUT:UNITS ...\" (no spaces in units)]"
+	@echo "                        [DROP_PARAMS=\"m ...\"] (drop those modules' base model_params)"
+	@echo "  plugin-run          RUN=<run folder or run file> [RUN_DIR=<output folder>]"
 	@echo "  plugin-list         List the installed plugins"
 	@echo "                        (paths: absolute, ~/..., or relative to the repo root)"
 	@echo
@@ -418,7 +422,16 @@ NGEN_BMI_CLI := $(ROOT)/$(VENV)/bin/ngen-bmi
 REPO_PATH := rp() { case "$$1" in /*) printf '%s' "$$1";; "~"|"~/"*) printf '%s' "$$HOME$${1\#\~}";; \
     *) printf '%s' "$(ROOT)/$$1";; esac; }
 
-.PHONY: plugin-install plugin-prepare plugin-run plugin-list
+# The options plugin-prepare (with BASE) and plugin-chain share. Recursive (=), and used only
+# where REPO_PATH has defined rp.
+PLUGIN_CHAIN_ARGS = $(foreach m,$(MAP),--map "$(m)") \
+    $(if $(BASE_ROOT),--base-root "$$(rp "$(BASE_ROOT)")") \
+    $(if $(DROP),--drop $(DROP)) \
+    $(foreach f,$(FILL_ZERO),--fill-zero "$(f)") \
+    $(if $(ROUTING),--routing "$$(rp "$(ROUTING)")") \
+    $(if $(DROP_PARAMS),--drop-params $(DROP_PARAMS))
+
+.PHONY: plugin-install plugin-prepare plugin-chain plugin-run plugin-list
 # A BOOST_ROOT given on the make command line wins; otherwise the compiled Boost
 # from setup-boost when there is one (the image's BOOST_ROOT has headers only).
 plugin-install:
@@ -436,23 +449,29 @@ plugin-prepare:
 	@[ -n "$(PLUGIN)" ] && [ -n "$(GPKG)" ] && [ -n "$(FORCING)" ] && [ -n "$(START)" ] && \
 	 [ -n "$(END)" ] && [ -n "$(OUT)" ] || { \
 	    echo "ERROR: set PLUGIN, GPKG, FORCING, START, END and OUT (IDS and PREP_ARGS are optional)"; exit 1; }
-	@[ -z "$(FEED)$(BASE_ROOT)$(DROP)$(FILL_ZERO)$(ROUTING)$(DROP_PARAMS)" ] || [ -n "$(BASE)" ] || { \
-	    echo "ERROR: FEED, BASE_ROOT, DROP, FILL_ZERO, ROUTING and DROP_PARAMS are for chaining: set BASE too"; exit 1; }
+	@[ -z "$(FEED)$(MAP)$(BASE_ROOT)$(DROP)$(FILL_ZERO)$(ROUTING)$(DROP_PARAMS)" ] || [ -n "$(BASE)" ] || { \
+	    echo "ERROR: FEED, MAP, BASE_ROOT, DROP, FILL_ZERO, ROUTING and DROP_PARAMS are for chaining: set BASE too"; exit 1; }
 	cd $(ROOT) && $(REPO_PATH) && "$(NGEN_BMI_CLI)" plugin prepare "$(PLUGIN)" \
 	    --gpkg "$$(rp "$(GPKG)")" --forcing "$$(rp "$(FORCING)")" \
 	    --start "$(START)" --end "$(END)" --out "$$(rp "$(OUT)")" \
 	    $(if $(IDS),--ids $(IDS)) \
-	    $(if $(BASE),--base "$$(rp "$(BASE)")" --feed "$(FEED)") \
-	    $(if $(BASE_ROOT),--base-root "$$(rp "$(BASE_ROOT)")") \
-	    $(if $(DROP),--drop $(DROP)) \
-	    $(foreach f,$(FILL_ZERO),--fill-zero "$(f)") \
-	    $(if $(ROUTING),--routing "$$(rp "$(ROUTING)")") \
-	    $(if $(DROP_PARAMS),--drop-params $(DROP_PARAMS)) \
+	    $(if $(BASE),--base "$$(rp "$(BASE)")" --feed "$(FEED)") $(PLUGIN_CHAIN_ARGS) \
 	    $(if $(PREP_ARGS),-- $(PREP_ARGS))
+
+# SRC_ROOT, not ROOT: that is the repo root in this file.
+plugin-chain:
+	$(require_ngen_bmi)
+	@[ -n "$(FROM)" ] && [ -n "$(BASE)" ] && [ -n "$(FEED)" ] || { \
+	    echo "ERROR: set FROM (run folder, run file or realization), BASE and FEED"; exit 1; }
+	cd $(ROOT) && $(REPO_PATH) && "$(NGEN_BMI_CLI)" plugin chain --from "$$(rp "$(FROM)")" \
+	    --base "$$(rp "$(BASE)")" --feed "$(FEED)" \
+	    $(if $(GPKG),--gpkg "$$(rp "$(GPKG)")") \
+	    $(if $(IDS),--ids $(IDS)) \
+	    $(if $(SRC_ROOT),--root "$$(rp "$(SRC_ROOT)")") $(PLUGIN_CHAIN_ARGS)
 
 plugin-run:
 	$(require_ngen_bmi)
-	@[ -n "$(RUN)" ] || { echo "ERROR: set RUN to a run folder (one holding ngen-run.json)"; exit 1; }
+	@[ -n "$(RUN)" ] || { echo "ERROR: set RUN to a run folder (one holding ngen-run.json) or a run file"; exit 1; }
 	cd $(ROOT) && $(REPO_PATH) && "$(NGEN_BMI_CLI)" plugin run "$$(rp "$(RUN)")" \
 	    $(if $(RUN_DIR),--run-dir "$$(rp "$(RUN_DIR)")")
 
