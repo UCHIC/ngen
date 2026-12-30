@@ -385,8 +385,15 @@ def test_prepare_drops_proj_data_only_in_own_env(installed_fake, hf_gpkg, tmp_pa
     assert os.environ["PROJ_DATA"] == "/elsewhere/share"    # the caller's environment is untouched
 
 
-def test_prep_env_rebuilt_when_python_changes(installed_fake, hf_gpkg, tmp_path):
+def test_prep_env_rebuilt_when_python_changes(installed_fake, hf_gpkg, tmp_path, monkeypatch):
+    # 3.0 and 3.1 only stand for two different versions: without uv they are minimums, which any
+    # Python meets, but uv would look for exactly those and refuses versions that old.
+    from ngen_bmi.plugins import registry
+    which = shutil.which
+    monkeypatch.setattr(registry.shutil, "which",
+                        lambda cmd, *args, **kw: None if cmd == "uv" else which(cmd, *args, **kw))
     folder = installed_fake.folder
+
     def set_python(version):
         data = json.loads((folder / "ngen-plugin.json").read_text())
         data["prepare"]["python"] = version
