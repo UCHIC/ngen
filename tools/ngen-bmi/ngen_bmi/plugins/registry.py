@@ -352,9 +352,10 @@ def schema() -> dict:
 
 # --- prepare -------------------------------------------------------------------------------------
 
-# Where this Python's PROJ and GDAL keep their data (conda sets these). The packages in a separate
-# prep environment bring their own, and a newer PROJ rejects an older proj.db.
-_GEO_DATA_VARS = ("PROJ_DATA", "PROJ_LIB", "GDAL_DATA")
+# PROJ and GDAL settings that conda makes for its own copies. The packages in a separate prep
+# environment bring their own data files, and a newer PROJ rejects an older proj.db. PROJ_NETWORK=ON
+# makes PROJ download correction grids; where it cannot, it returns inf coordinates without an error.
+_GEO_VARS = ("PROJ_DATA", "PROJ_LIB", "PROJ_NETWORK", "GDAL_DATA")
 
 
 def _version(text: str) -> tuple:
@@ -464,7 +465,7 @@ def prepare(name: str, *, gpkg: PathLike, forcing: PathLike, start: str, end: st
     run_file = out_dir / RUN_FILE
     before = _stat(run_file)
     run_streaming(cmd, cwd=out_dir, log=out_dir / "prepare.log",
-                  unset=_GEO_DATA_VARS if own_env else ())
+                  unset=_GEO_VARS if own_env else ())
     after = _stat(run_file)
     if after is None:
         raise PluginError(f"{name}'s prepare command finished but wrote no {RUN_FILE} in "

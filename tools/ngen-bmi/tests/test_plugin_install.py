@@ -364,11 +364,12 @@ def test_wrapper_build_env_without_value_warns(plugins_home, fake_repo, fake_nge
 
 
 @pytest.mark.parametrize("own_env", [True, False])
-def test_prepare_drops_proj_data_only_in_own_env(installed_fake, hf_gpkg, tmp_path, monkeypatch,
-                                                 own_env):
+def test_prepare_drops_geo_vars_only_in_own_env(installed_fake, hf_gpkg, tmp_path, monkeypatch,
+                                                own_env):
     """Conda points PROJ_DATA and GDAL_DATA at its own files; a separate prep environment has
-    its own PROJ and GDAL, which can reject them. A prepare in this Python still needs them."""
-    names = ("PROJ_DATA", "PROJ_LIB", "GDAL_DATA")
+    its own PROJ and GDAL, which can reject them. PROJ_NETWORK=ON, also from conda, gives inf
+    coordinates where PROJ cannot download. A prepare in this Python keeps conda's settings."""
+    names = ("PROJ_DATA", "PROJ_LIB", "PROJ_NETWORK", "GDAL_DATA")
     for name in names:
         monkeypatch.setenv(name, "/elsewhere/share")
     monkeypatch.setenv("KEPT", "yes")

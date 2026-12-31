@@ -214,7 +214,7 @@ dropped when any placeholder in it is empty: UEB's `["--ids", "${ids}"]` is left
 are given. With `prepare.python` and `prepare.requirements`, `prepare` first makes a separate Python
 environment in the plugin folder (with `uv` when it is available) and fills `${python}` with it, so
 the preparation tool's packages never mix with `ngen_bmi`'s. The command then runs without
-`PROJ_DATA`, `PROJ_LIB` and `GDAL_DATA`, which conda points at its own PROJ and GDAL files.
+`PROJ_DATA`, `PROJ_LIB`, `PROJ_NETWORK` and `GDAL_DATA`, which conda sets for its own PROJ and GDAL.
 
 ### `parameters` and `codec`: setting parameters by name
 
